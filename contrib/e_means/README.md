@@ -620,6 +620,16 @@ offset. It is not available in spherical mode. With centering, pass FP32 data or
 
 **Low dimension.** In very low dimensions (2 or 3), 16-bit formats are more likely to hurt the result, so FP32 is the safer choice: on a GPU, use `QuantizedEmeans(d, k, quantizer=None)` to keep FP32.
 
+**Low-contrast data.** When the vectors sit in a tight cone (unit vectors whose typical cosine
+similarity is around 0.95, common with some text embeddings), the nearest centroids differ by less
+than BF16's rounding. The default BF16 conversion of FP32 input then mislabels rows and trains worse
+centroids. On an RX 9060 XT (d = 384, k = n / 50, average pairwise cosine 0.957), about 18% of rows
+got a different label than in FP32, and the recall of near-duplicate pairs (within the 16 nearest
+centroids) fell from 0.78 to 0.74 at 100k rows. Native FP32 matched the CPU result. For such data, or
+for anything sensitive to borderline pairs, such as deduplication, use
+`QuantizedEmeans(d, k, quantizer=None)` on the GPU to keep FP32. Centering (above) is not available in
+spherical mode.
+
 ## How the centroid updates work
 
 e-means is based on exponential moving average updates: each centroid is the ratio of two running averages: one counts the number of points the cluster receives, the other sums the embeddings of these points. At each mini-batch, these averages are updated as follows:
