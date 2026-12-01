@@ -879,7 +879,7 @@ class QuantizedEmeans(Emeans):
             if self._spherical_centered:
                 raise ValueError(
                     "spherical training with a centered CastQuantizer requires "
-                    "assignment_backend='triton' or 'torch'")
+                    "assignment_backend='triton' or 'native'")
             dtype = self._input_dtype or torch.bfloat16
             if dtype is torch.float8_e4m3fn and self._fp8_peak is None:
                 self._fp8_peak = centroids.new_zeros(())

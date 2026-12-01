@@ -531,7 +531,7 @@ class TestSphericalCenteredCast(unittest.TestCase):
     Rows are coded as x - m and centroids stay uncentered; the FP32 bias -2 m.c keeps the
     distance -2 x.c, so assign() returns x.c. On a tight cone (cosine ~0.96) plain BF16
     mislabels ~16% of rows against its own final centroids; centering keeps over 98.5%.
-    Measured on an RX 9060 XT: plain BF16 0.842, centered 0.992-0.994; FP16 0.991 / 0.999.
+    Measured on an RX 9060 XT: plain BF16 0.842, centered 0.992; FP16 0.991 / 0.999.
     """
 
     def _fit(self, x, dtype, center, backend):
