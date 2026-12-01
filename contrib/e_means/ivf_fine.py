@@ -125,7 +125,8 @@ def _merge(p_sc, p_id, n, P):
     ids = torch.empty((n, 2), dtype=torch.int32, device=p_sc.device)
     BP = triton.next_power_of_2(2 * P)
     BR = max(1, min(64, 1024 // BP))
-    _merge_kernel[(triton.cdiv(n, BR),)](p_sc, p_id, scores, ids, n, P, BR=BR, BP=BP, num_warps=4)
+    _merge_kernel[(triton.cdiv(n, BR),)](p_sc, p_id, scores, ids, n, P, BR=BR, BP=BP, num_warps=4,
+                                         enable_fp_fusion=True)  # e-means-rocm: as _search_kernel
     return scores, ids
 
 
@@ -157,7 +158,8 @@ def _search_triton(index, xq, vecs, coarse_idx):
     if slots:
         _search_kernel[(slots,)](xq, vecs, index.vectors_norms, index.ids, lims, pair_row, pair_id, item_list,
                                  item_start, item_count, p_sc, p_id, d, xq.stride(0), vecs.stride(0),
-                                 BM=BM, BN=BN, BK=BK, IEEE=ieee, num_warps=4, num_stages=stages)
+                                 BM=BM, BN=BN, BK=BK, IEEE=ieee, num_warps=4, num_stages=stages,
+                                 enable_fp_fusion=True)  # e-means-rocm: Triton 3.8/3.9 default, explicit
     return _merge(p_sc, p_id, n, P)
 
 

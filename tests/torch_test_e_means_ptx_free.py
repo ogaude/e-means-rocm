@@ -261,9 +261,9 @@ class FastLaunchGateTest(unittest.TestCase):
 
     def test_gate(self):
         self.assertFalse(self._verified(None, "3.8.0"))  # CUDA (or CPU) torch: Triton's own launch
-        self.assertFalse(self._verified("10.1", "3.9.0"))  # unverified Triton
+        self.assertFalse(self._verified("10.1", "3.10.0"))  # unverified Triton
         self.assertFalse(self._verified("10.1", "3.7.1"))
-        if ta.triton.__version__.startswith("3.8."):
+        if ta.triton.__version__.startswith(("3.8.", "3.9.")):
             self.assertTrue(self._verified("10.1", ta.triton.__version__))
 
     def test_unverified_stack_uses_triton_launch(self):

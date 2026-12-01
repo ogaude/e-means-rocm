@@ -54,7 +54,8 @@ def _compile(arch, physical_d, num_stages=None, unsigned=False, packed=True,
     return triton.compile(
         ASTSource(fn=ta._assign_int8_kernel, signature=signature, constexprs=constexprs),
         target=GPUTarget("hip", arch, 32 if arch.startswith("gfx1") else 64),
-        options=dict(num_warps=num_warps,
+        # enable_fp_fusion as assign_int8_rows launches it (Triton 3.9 warns when it is unset).
+        options=dict(num_warps=num_warps, enable_fp_fusion=True,
                      num_stages=stages if num_stages is None else num_stages))
 
 

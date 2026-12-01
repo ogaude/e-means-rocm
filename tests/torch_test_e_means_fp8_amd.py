@@ -178,7 +178,7 @@ class Pow2MatchesLdexpTest(unittest.TestCase):
         exps = exponents.repeat_interleave(len(codes))
         out = torch.empty_like(values)
         _scale_kernel[(triton.cdiv(len(values), 1024),)](values, exps, out, len(values),
-                                                        BLOCK=1024)
+                                                        BLOCK=1024, enable_fp_fusion=True)
         expected = torch.ldexp(values, exps)
         same = (_bits(out) == _bits(expected)) | (torch.isnan(out) & torch.isnan(expected))
         if not bool(same.all()):

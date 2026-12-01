@@ -38,7 +38,7 @@ from .device_profile import nvidia_capability
 class _FastLaunch:
     """e-means-rocm: launch a JIT kernel through its compiled handle, skipping Triton's binder.
 
-    Triton (3.8) specializes every argument on every launch: in Python, per tensor, its 16-byte
+    Triton (3.8, 3.9) specializes every argument on every launch: in Python, per tensor, its 16-byte
     alignment and (AMD buffer ops) whether its storage fits 2 GiB; about 20 us per launch of the
     revival kernels, a third of a 200k-row fit's wall time. The key here records the same facts
     (tensor dtype, alignment, storage under 2 GiB; integer == 1, % 16, width class; every
@@ -49,7 +49,9 @@ class _FastLaunch:
     own lookup on every hit and raises if it names another kernel (used by the tests).
 
     It copies private Triton internals, so it runs only where they were verified: a ROCm (HIP)
-    torch with Triton 3.8.x and every attribute it reads present. Elsewhere, NVIDIA included,
+    torch with Triton 3.8.x or 3.9.x and every attribute it reads present. 3.9 adds the
+    fpsan_homomorphic_casts compilation knob to every launch's options; a launch with it set goes
+    through Triton. Elsewhere, NVIDIA included,
     every launch is Triton's own.
     """
 
@@ -57,7 +59,7 @@ class _FastLaunch:
     # Read once at import: the switches are for tests and debugging, not toggled mid-run.
     _ENABLED = __import__("os").environ.get("EMEANS_ROCM_FAST_LAUNCH") != "0"
     _CHECK = __import__("os").environ.get("EMEANS_ROCM_CHECK_FAST_LAUNCH") == "1"
-    _VERIFIED_TRITON = ("3.8.",)
+    _VERIFIED_TRITON = ("3.8.", "3.9.")
     _supported = None  # decided on first launch: _verified()
 
     @classmethod
@@ -113,6 +115,7 @@ class _FastLaunch:
         knobs = triton.knobs
         if (fn.pre_run_hooks or knobs.runtime.debug
                 or kwargs.get("debug") or knobs.compilation.instrumentation_mode
+                or getattr(knobs.compilation, "fpsan_homomorphic_casts", False)  # Triton 3.9
                 or knobs.runtime.add_stages_inspection_hook is not None):
             return fn.run(*args, grid=grid, warmup=False, **kwargs)
         values = list(args) + self.defaults[len(args):]
@@ -161,6 +164,8 @@ class _FastLaunch:
         fn = self.fn
         kwargs = dict(kwargs, debug=kwargs.get("debug", fn.debug) or knobs.runtime.debug,
                       instrumentation_mode=knobs.compilation.instrumentation_mode)
+        if hasattr(knobs.compilation, "fpsan_homomorphic_casts"):  # Triton 3.9, as JITFunction.run
+            kwargs["fpsan_homomorphic_casts"] = knobs.compilation.fpsan_homomorphic_casts
         kernel_cache, kernel_key_cache, _, _, binder = fn.device_caches[device]
         _, specialization, options = binder(*args, **kwargs)
         expected = kernel_cache.get(compute_cache_key(kernel_key_cache, specialization, options))
@@ -185,6 +190,10 @@ def _fast(fn):
 
 
 _INT32_MAX = 2**31 - 1
+# e-means-rocm: FP fusion for the kernels that never set it, explicitly. It is Triton 3.8's and 3.9's
+# default (3.9 warns when it is left unset), so results do not change; Triton 3.10 turns the default
+# off, which would change these kernels' rounding. Kernels whose numerics need it off pass False.
+_FP_FUSION = True
 # ROCm (10.1) Triton keeps num_stages - 1 LDS copies of each streamed tile; at three
 # stages the FP16/BF16 tiles exceed the 64 KiB LDS of gfx942 (MI300X/MI325X).
 _NUM_STAGES = 2 if torch.version.hip else 3
@@ -1517,7 +1526,7 @@ def _resolve_pending(x, centroids, centroid_norm, labels, second_label, pending,
         x, centroids, centroid_norm, labels, second_label, pending, b, centroids.shape[0], d,
         x.stride(0), x.stride(1), centroids.stride(0), centroids.stride(1),
         TILE=tile, BLOCK_D=min(128, triton.next_power_of_2(d)), ROWS=rows, FP16=fp16,
-        num_warps=4)
+        num_warps=4, enable_fp_fusion=_FP_FUSION)
 
 
 def _launch_assignment(
@@ -1610,6 +1619,7 @@ def _launch_assignment(
             **descriptors,
             num_warps=num_warps,
             num_stages=num_stages,
+            enable_fp_fusion=_FP_FUSION,
         )
         if second_label is not None and defer and not is_fp8:
             _resolve_pending(x, centroids, centroid_norm, labels, second_label, pending,
@@ -1656,6 +1666,7 @@ def _launch_assignment(
         DEFER_SECOND_LABEL=defer,
         num_warps=_SPLIT_K_NUM_WARPS,
         num_stages=_AMD_SPLIT_K_STAGES.get(_amd_family(x.device), _SPLIT_K_NUM_STAGES),
+        enable_fp_fusion=_FP_FUSION,
     )
     _reduce_split_k_kernel[(b,)](
         x,
@@ -1685,6 +1696,7 @@ def _launch_assignment(
         partial_pending_ptr=partial_pending,
         pending_ptr=pending,
         num_warps=4,
+        enable_fp_fusion=_FP_FUSION,
     )
     if second_label is not None and defer and not is_fp8:
         _resolve_pending(x, centroids, centroid_norm, labels, second_label, pending, _SPLIT_K_BLOCK_K, is_fp16)
@@ -1751,6 +1763,7 @@ def prepare_int8_centroids(centroids, representation, *, validate=True):
             UNSIGNED=unsigned,
             BLOCK_D=_INT8_PREPARE_BLOCK_D,
             num_warps=4,
+            enable_fp_fusion=_FP_FUSION,
         )
     return prepared, norm
 
@@ -1858,6 +1871,7 @@ def assign_int8_rows(
                 UNSIGNED=unsigned,
                 BLOCK_D=_INT8_PREPARE_BLOCK_D,
                 num_warps=4,
+                enable_fp_fusion=_FP_FUSION,
             )
             x = staged
             unsigned = False
@@ -1899,6 +1913,7 @@ def assign_int8_rows(
             **descriptors,
             num_warps=num_warps,
             num_stages=num_stages,
+            enable_fp_fusion=_FP_FUSION,
         )
     return distance, labels
 
@@ -2011,6 +2026,7 @@ def accumulate_bytes(rows, labels, stats, *, fp8_code_units=False, shift=False):
         _fast(_byte_stats_kernel)[(triton.cdiv(n * (d + 1), 512),)](
             rows, labels, stats, n, d, rows.stride(0), labels.stride(0), stats.stride(0),
             SHIFT=shift, BLOCK=512,
+            enable_fp_fusion=_FP_FUSION,
         )
     torch.autograd.graph.increment_version(stats)
     return True
@@ -2035,7 +2051,7 @@ def copy_byte_stats(source, out, *, unsigned):
     with torch.cuda.device(source.device):
         _copy_byte_stats_kernel[(triton.cdiv(k * width, 512),)](
             source, out, k, width - 1, source.stride(0), out.stride(0),
-            UNSIGNED=unsigned, BLOCK=512)
+            UNSIGNED=unsigned, BLOCK=512, enable_fp_fusion=_FP_FUSION)
     torch.autograd.graph.increment_version(out)
 
 
@@ -2586,7 +2602,7 @@ def removal_split(stats, axes, source, target, count):
         _fast(_removal_split_kernel)[(len(source),)](
             stats, axes, source, target, stats.shape[1], axes.shape[1], stats.stride(0),
             BLOCK_W=triton.next_power_of_2(stats.shape[1]), BLOCK_D=triton.next_power_of_2(axes.shape[1]),
-            count=count, num_warps=4)
+            count=count, num_warps=4, enable_fp_fusion=_FP_FUSION)
     torch.autograd.graph.increment_version((stats, axes))
     return True
 
@@ -2751,7 +2767,7 @@ def accumulate_segments(rows, labels, stats, segments=None):
     with torch.cuda.device(rows.device):
         _fast(_segment_sums_kernel)[(pieces + k,)](
             rows, order, offsets, sorted_labels, partial, counter, stats, rows.shape[1], len(rows), pieces,
-            rows.stride(0), stats.stride(0), BLOCK_R=block_r, BLOCK_D=block_d, LONG=_LONG_SEGMENT, num_warps=warps)
+            rows.stride(0), stats.stride(0), BLOCK_R=block_r, BLOCK_D=block_d, LONG=_LONG_SEGMENT, num_warps=warps, enable_fp_fusion=_FP_FUSION)
     torch.autograd.graph.increment_version(stats)
     return True
 
@@ -2860,10 +2876,10 @@ def closing_sums(x, index, starts, sums, counts, step, cast=None):
     warps = 1 if block <= 32 else 2 if block <= 64 else 4
     _closing_partials_kernel[(bound, triton.cdiv(d, block))](
         x, x.stride(0), x.stride(1), index, starts, offsets, owner, left, right, k, step, d,
-        UNIT_INNER=x.stride(1) == 1, PIECE=_CLOSING_PIECE, BLOCK_D=block, UNROLL=8, CAST=_CLOSING_CAST[cast], num_warps=warps)
+        UNIT_INNER=x.stride(1) == 1, PIECE=_CLOSING_PIECE, BLOCK_D=block, UNROLL=8, CAST=_CLOSING_CAST[cast], num_warps=warps, enable_fp_fusion=_FP_FUSION)
     _closing_flush_kernel[(k, triton.cdiv(d, block))](
         starts, offsets, left, right, sums, sums.stride(0), counts, step, d,
-        PIECE=_CLOSING_PIECE, BLOCK_D=block, num_warps=warps)
+        PIECE=_CLOSING_PIECE, BLOCK_D=block, num_warps=warps, enable_fp_fusion=_FP_FUSION)
 
 
 @triton.jit(do_not_specialize=["stride_inner"])
@@ -2948,4 +2964,4 @@ def twin_route(x, index, labels, stale, key, segment, target, source, born, move
         labels, stale, key, target, source, born, moved_at,
         centroids, centroids.stride(0), n, begin, span, events, segment, d,
         BLOCK_R=block_r, BLOCK_D=block_d, CAST=_CLOSING_CAST[cast],
-        LOCAL_ROWS=row_index is not None, UNIT_INNER=x.stride(1) == 1, num_warps=4)
+        LOCAL_ROWS=row_index is not None, UNIT_INNER=x.stride(1) == 1, num_warps=4, enable_fp_fusion=_FP_FUSION)

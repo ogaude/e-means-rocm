@@ -2397,6 +2397,10 @@ if cuda_supported:
         tiled.train(torch.zeros((2, 1), device="cuda"))
         assert float(tiled.centroids[0, 0]) == 0
 '''
+        if torch.cuda.is_available():  # the child uses the GPU: see test_fast_launch_matches_triton_launch
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
         subprocess.run([sys.executable, "-c", script, str(Path(e_means.__file__).resolve())],
                        check=True, timeout=60)
 
@@ -2745,6 +2749,12 @@ if cuda_supported:
             "        c, labels = model.train(data)\n"
             "        h.update(c.cpu().numpy().tobytes()); h.update(labels.cpu().numpy().tobytes())\n"
             "print(h.hexdigest(), sum(len(f.cache) for f in ta._FAST_LAUNCHERS.values()))\n")
+        # Free this process's cached GPU memory first: after a long suite the PyTorch cache can hold
+        # nearly all VRAM, and a starved child process can hang inside the HIP runtime (observed on
+        # an RX 9060 XT: an hipBLASLt out-of-memory error, then a wait that never returns).
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
         results = {}
         for mode, env in (("fast", {}), ("checked", {"EMEANS_ROCM_CHECK_FAST_LAUNCH": "1"}),
                           ("off", {"EMEANS_ROCM_FAST_LAUNCH": "0"})):
