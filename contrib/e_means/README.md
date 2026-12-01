@@ -514,10 +514,10 @@ Which implementation your run will use (CuTe, Triton, PyTorch) is automatically 
 - Training uses the plain (eager) loop on AMD, not CUDA-graph replay. Results are the same, only
   speed differs. Replay works on the RX 9060 XT but gave no measurable speed-up there, so it is
   opt-in: set `EMEANS_ROCM_GRAPH_REPLAY=1`.
-- Fast kernel launch (v0.2.9): on ROCm with Triton 3.8.x, the per-step Triton kernels are
+- Fast kernel launch (v0.2.9; Triton 3.9 since v0.2.11): on ROCm with Triton 3.8.x or 3.9.x, the per-step Triton kernels are
   launched through their cached compiled kernel instead of Triton's per-launch argument
   specialization (7.4 µs instead of 9.1 µs per launch in a tight loop, 16-17 µs instead of
-  22-23 µs inside a 200k-row fit). The key it uses is equal to or finer than
+  22-23 µs inside a 200k-row fit, measured on Triton 3.8). The key it uses is equal to or finer than
   Triton's, so it picks the kernel Triton would; results are the same. A non-ROCm torch (NVIDIA
   included) or any other Triton version uses Triton's own launch. `EMEANS_ROCM_FAST_LAUNCH=0` turns it off;
   `EMEANS_ROCM_CHECK_FAST_LAUNCH=1` also runs Triton's lookup on every launch and raises on a

@@ -4,7 +4,7 @@ AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob
 faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
-> **Status: v0.2.10 released (tag `e-means-rocm-v0.2.10`) for RX 9000 (gfx1200), installable with
+> **Status: v0.2.11 released (tag `e-means-rocm-v0.2.11`) for RX 9000 (gfx1200), installable with
 > `pip install emeans-rocm`; synced with upstream faiss `b14b3d69`. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
@@ -25,6 +25,8 @@ python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ \
   "torch[device-gfx1200]==2.14.0+rocm10.1.0"     # brings triton 3.8.0+rocm10.1.0
 python -m pip install emeans-rocm
 ```
+
+torch 2.15.0+rocm10.1.0, which brings Triton 3.9.0, is also tested (v0.2.11).
 
 The wheel extra is named after the GPU target (`device-gfx1200` here; `rocminfo` shows yours).
 Install torch first: the package does not list it as a dependency, because pip would then
@@ -288,9 +290,10 @@ Supported data per GPU and the converters are in the kernel table of the
   kernels; the bit-level numerics tests have only run on AMD.
 - **Several GPUs** (`DistributedEmeans`, sharded centroids) are expected to work on AMD but are
   untested until v0.5; their tests stay skipped on ROCm.
-- **Fast kernel launch is verified on ROCm with Triton 3.8.x only** (v0.2.9). There the per-step
+- **Fast kernel launch is verified on ROCm with Triton 3.8.x and 3.9.x only** (v0.2.9; 3.9 since
+  v0.2.11). There the per-step
   Triton kernels skip Triton's per-launch argument specialization (7.4 µs instead of 9.1 µs per
-  launch in a tight loop, same compiled kernels, same results); a non-ROCm torch (NVIDIA included) or any other
+  launch in a tight loop, measured on 3.8, same compiled kernels, same results); a non-ROCm torch (NVIDIA included) or any other
   Triton version uses Triton's own launch. `EMEANS_ROCM_FAST_LAUNCH=0` turns it off and
   `EMEANS_ROCM_CHECK_FAST_LAUNCH=1` checks every launch against Triton's own lookup.
 - **Spherical centered casts** (v0.2.10) run on the Triton and PyTorch (`"native"`) assignment
@@ -298,6 +301,19 @@ Supported data per GPU and the converters are in the kernel table of the
   `assignment_backend="triton"`. They have not been run on NVIDIA. The mean is fitted once by
   `CastQuantizer.train(sample)`; data whose mean drifts far from that sample's is expected to lose
   part of the gain (not measured).
+- **`NumpyEmeans` with as many clusters as rows (n == k) often does not return a permutation, and
+  k > n without `init_centroids` fails.** With cluster revival on, a one-row cluster can lose its row while the centroids
+  move; revival then splits another cluster into it, and a split late in training leaves one cluster
+  empty and another with two rows. Upstream faiss-cpu 1.16 behaves the same way (at n = k = 6 with
+  threshold 0.1, every run had a revival split, in both; the late-split explanation is our reading). The rates depend on the size and
+  the revival mode (100 seeds, d 8, 5 epochs, spherical, clustered data, n == k from 6 to 32): with `unused_threshold=0.1`, 52% to 100% of runs upstream and 67%
+  to 100% here; with this port's default cost-based revival, 26% to 100% (upstream's default
+  behaves as 0.1). With revival off (`unused_threshold=0`) no run failed, at n == k nor with n
+  slightly above k, so callers that need one row per cluster should turn revival off. With k > n,
+  upstream raises an unrelated `IndexError` (NumPy) or tensor shape error (PyTorch) whatever the
+  revival setting (facebookresearch/faiss#6017); since v0.2.11 this port raises a `ValueError` that
+  says to pass `init_centroids` or use k ≤ n. Training k > n from `init_centroids` works. Reported
+  by emeans-dify (v0.2.9); measured 2026-12-01.
 - **Training is not always bit-reproducible by default**, on AMD as upstream on NVIDIA. Since the
   upstream b14b3d69 sync, with the Triton backend and cluster revival on (the default, cost-based or
   mass-based), floating-point batch sums are added from label-sorted rows without atomics, up to
@@ -317,7 +333,7 @@ Supported data per GPU and the converters are in the kernel table of the
 
 Recorded development stack: ROCm 10.1.0, Python 3.14, torch 2.14.0+rocm10.1.0,
 triton 3.8.0+git669b31ac.rocm10.1.0, faiss-cpu 1.16.0, on an RX 9060 XT (gfx1200, 32 CUs, wave32, 64 KiB
-LDS per workgroup, 16 GB).
+LDS per workgroup, 16 GB). Also tested since v0.2.11: torch 2.15.0+rocm10.1.0 with triton 3.9.0.
 
 ### Running the tests
 
@@ -431,6 +447,7 @@ and the way the fork was installed.
 | **v0.2.8** | FP8 training 1.48× to 1.91× faster at 1M to 4M rows (code-unit sums from label-sorted rows), results unchanged | **released** 2026-11-27 |
 | **v0.2.9** | Small shapes: INT8/FP8 1.08× to 1.17× faster at 200k and 1M rows, BF16 1.13× at 200k (one label sort per chunk, fast kernel launch on ROCm), results unchanged | **released** 2026-11-28 |
 | **v0.2.10** | Spherical training with a centered `CastQuantizer` for low-contrast (tight-cone) embeddings: 99.8% label agreement with FP32 (BF16 default: 82%) at 1.16× to 1.29× the BF16 default's time, 3.2× to 6.2× faster than FP32; default paths unchanged | **released** 2026-12-01 |
+| **v0.2.11** | Triton 3.9 (torch 2.15.0+rocm10.1.0) with fast launch; explicit FP fusion, so the default change Triton 3.9 announces for 3.10 should not change results; a clear error for k > n; results unchanged in Triton's default environment | **released** 2026-12-01 |
 
 Not scheduled on either track:
 
@@ -451,6 +468,39 @@ Not scheduled on either track:
 | MI350 (gfx950), if the cloud offers one | measure its LDS limit and lift or keep the 64 KiB cap (see Known limitations) |
 
 ### Release history
+
+**v0.2.11 (2026-12-01, tag `e-means-rocm-v0.2.11`)**: Triton 3.9, explicit FP fusion, k > n.
+*Changes.* Fast kernel launch now also runs with Triton 3.9.x (torch 2.15.0+rocm10.1.0). Triton 3.9
+adds the `fpsan_homomorphic_casts` compilation option to every launch: a launch with it set goes
+through Triton's own launch. Triton 3.10 is not verified and falls back to Triton's own launch. The 16 Triton
+launches that left `enable_fp_fusion` unset now pass `True`. That is the 3.8 and 3.9 default, so
+results do not change in Triton's default environment, and 3.9's warning about it is gone; 3.9 warns
+that 3.10 will turn the default off, which would change these kernels' rounding. These launches now
+also ignore `TRITON_DEFAULT_FP_FUSION=0` (on Triton 3.9, `TRITON_FORCE_DISABLE_FP_FUSION=1` still
+turns fusion off). `train()` with fewer rows than centroids raises a `ValueError` naming the fix
+(pass `init_centroids`, or k ≤ n) instead of an unrelated `IndexError` or shape error (`NumpyEmeans`,
+`Emeans`, `QuantizedEmeans`; `EmeansShardedCentroids` checks the rows on each rank, untested); upstream
+has the same crash (facebookresearch/faiss#6017). Known limitations gain a bullet on n == k. Two of
+the tests that start GPU child processes free the parent's cached GPU memory first.
+*Results* (RX 9060 XT). Centroid hashes of 12 trainings (FP32, FP16, BF16, spherical BF16, INT8, FP8
+at 200k × 64 and 1M × 128, 3 epochs) are identical to v0.2.10's on Triton 3.8.0, and identical on
+Triton 3.9.0. Fast launch on Triton 3.9 saves as much as on 3.8: 200k × 64, 1,024 centroids, 3 epochs,
+median over five rounds (each configuration a fresh process, median of ten warm fits), fast launch off → on, BF16
+34.7 → 32.2 ms and INT8 43.8 → 40.7 ms on 3.9 (34.9 → 32.8 ms and 44.1 → 41.8 ms on 3.8); round
+medians spread by up to 7 ms, so single runs cannot show the 2-3 ms saving. Tests: 396 passed and 88 skipped on gfx1200 with Triton 3.8 (400 with graph replay, 295 with the GPU hidden), 396 with Triton 3.9 with every fast launch checked and the FP-fusion warning as an error; two new tests.
+*Hypotheses.* The hang behind the test change: a child process started while the parent pytest process
+held 15.2 GB of VRAM (amd-smi, 36 MB free; read during the session, not logged) waited forever in the
+HIP runtime (GPU idle). The parent held that much probably because failed tests keep their GPU
+tensors alive through their tracebacks. With one process holding 15,872 MiB on purpose (also not
+logged), a second one got out-of-memory errors from PyTorch and hipBLASLt, then made no progress
+until its 100 s timeout. That a starved process hangs instead of failing is our reading
+of ROCm 10.1's behaviour, not traced inside the runtime.
+*Issues.* The first fits after upgrading compile many kernels again: the first whole Triton 3.8 test
+suite after the change took 10 min 21 s, the next ones 1 min 44 s. Triton's cache key includes each
+kernel's source line (`JITFunction.cache_key`), and the change moved the kernels in
+`triton_assignment.py`; that this caused the recompile is likely (the first run printed 2,455
+compile-time warnings, the next 8) but not tested on its own. Triton 3.10 is untested, and
+fast launch is off there. NVIDIA is not run (999.3).
 
 **v0.2.10 (2026-12-01, tag `e-means-rocm-v0.2.10`)**: spherical centered casts.
 *Changes.* `QuantizedEmeans(d, k, spherical=True, quantizer=CastQuantizer(d, dtype, center=True))`
