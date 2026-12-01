@@ -189,8 +189,9 @@ class QuantizedEmeans(Emeans):
         self._batch_operand = self._stats_operand = None
         self._centered_cast = getattr(quantizer, "center", False)
         self._cast_fit_token = None
-        if self.spherical and self._centered_cast:
-            raise ValueError("spherical assignment does not support centered CastQuantizer")
+        # e-means-rocm: a spherical centered cast ranks bf16(x - m) . c(16-bit) + m . c, the
+        # bias in FP32 (see _prepare_torch_assignment); CuTe has no such bias and refuses it.
+        self._spherical_centered = self.spherical and self._centered_cast
 
     def _check_cast_fit(self):
         if self._centered_cast:
@@ -412,7 +413,8 @@ class QuantizedEmeans(Emeans):
         else:
             _separate_splits(
                 donor_centroids, child_centroids, self._input_dtype,
-                self.quantizer if self._centered_cast else None,
+                # Spherical centered casts represent centroids uncentered.
+                self.quantizer if self._centered_cast and not self.spherical else None,
             )
 
     def _assign_rows(
@@ -874,6 +876,10 @@ class QuantizedEmeans(Emeans):
         if self.spherical and centroids is self._centroids:
             centroids = self._readout()
         if self._assignment_backend == "cute":
+            if self._spherical_centered:
+                raise ValueError(
+                    "spherical training with a centered CastQuantizer requires "
+                    "assignment_backend='triton' or 'torch'")
             dtype = self._input_dtype or torch.bfloat16
             if dtype is torch.float8_e4m3fn and self._fp8_peak is None:
                 self._fp8_peak = centroids.new_zeros(())
@@ -926,16 +932,23 @@ class QuantizedEmeans(Emeans):
                 from .triton_assignment import _pad_columns
 
                 represented = _pad_columns(represented, 64)
+        elif self._spherical_centered:
+            # e-means-rocm: rows are coded as x - m, centroids stay uncentered unit directions.
+            # The kernels rank centroid_norm - 2 x.c, so centroid_norm = -2 m.c (FP32) gives
+            # -2 (x - m).c - 2 m.c = -2 x.c: the uncentered spherical distance, with rounding
+            # error (x - m).(c16 - c) instead of x.(c16 - c) for rows in a tight cone.
+            represented = centroids.to(dtype)
         else:
             represented = (
                 self.quantizer.compute_codes(centroids)
                 if self._centered_cast else centroids.to(dtype)
             )
-        norm = (
-            centroids.new_zeros(len(centroids))
-            if self.spherical
-            else represented[:, : self.d].float().square().sum(dim=1)
-        )
+        if self._spherical_centered:
+            norm = torch.mv(centroids.float(), self.quantizer.shift).mul_(-2.0).contiguous()
+        elif self.spherical:
+            norm = centroids.new_zeros(len(centroids))
+        else:
+            norm = represented[:, : self.d].float().square().sum(dim=1)
         if self._assignment_backend == "triton" and dtype is torch.float32:
             represented = represented.t().contiguous().t()
         if (

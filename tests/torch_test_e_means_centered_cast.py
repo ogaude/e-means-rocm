@@ -181,9 +181,9 @@ class TestCenteredCastCPU(unittest.TestCase):
 
     def test_spherical_guard_split_frame_and_decoded_row_rounding(self):
         for dtype in (torch.float16, torch.bfloat16):
-            with self.assertRaisesRegex(ValueError, "spherical"):
-                QuantizedEmeans(1, 1, spherical=True,
-                                quantizer=CastQuantizer(1, dtype, center=True))
+            # e-means-rocm 0.2.10: spherical centered casts are accepted (FP32 bias m . c).
+            QuantizedEmeans(1, 1, spherical=True,
+                            quantizer=CastQuantizer(1, dtype, center=True))
             QuantizedEmeans(1, 1, spherical=True, quantizer=CastQuantizer(1, dtype))
             for shift in (0., 3., 50., 1000., -1000., float(2**39), -float(2**39)):
                 q = _fit([shift], dtype)
@@ -513,6 +513,89 @@ def _distributed_worker(rank, rendezvous):
         path.write_text(json.dumps(record, sort_keys=True) + "\n")
     finally:
         dist.destroy_process_group()
+
+
+def _tight_cone(n, d, spread, seed):
+    """Unit rows around one direction: average pairwise cosine about 1 - spread**2."""
+    g = torch.Generator().manual_seed(seed)
+    c = torch.randn(d, generator=g)
+    c /= c.norm()
+    x = c + spread * torch.randn(n, d, generator=g) / d ** 0.5
+    return (x / x.norm(dim=1, keepdim=True)).cuda()
+
+
+@unittest.skipUnless(_cuda_ready(), "requires a CUDA/ROCm GPU with reduced-precision Triton support")
+class TestSphericalCenteredCast(unittest.TestCase):
+    """e-means-rocm 0.2.10: spherical training with a centered CastQuantizer.
+
+    Rows are coded as x - m and centroids stay uncentered; the FP32 bias -2 m.c keeps the
+    distance -2 x.c, so assign() returns x.c. On a tight cone (cosine ~0.96) plain BF16
+    mislabels ~16% of rows against its own final centroids; centering keeps over 98.5%.
+    Measured on an RX 9060 XT: plain BF16 0.842, centered 0.992-0.994; FP16 0.991 / 0.999.
+    """
+
+    def _fit(self, x, dtype, center, backend):
+        q = CastQuantizer(x.shape[1], dtype, center=center)
+        if center:
+            q.train(x[:2048])
+            q.to("cuda")
+        model = QuantizedEmeans(x.shape[1], 64, nepochs=3, seed=1, spherical=True,
+                                quantizer=q, assignment_backend=backend)
+        model.train(x)
+        similarity, labels = model.assign(x)
+        reference = x.double() @ model.centroids.double().T
+        agreement = (labels == reference.argmax(1)).double().mean().item()
+        error = (similarity.double() - reference.gather(1, labels[:, None]).squeeze(1)).abs().max().item()
+        return model, agreement, error
+
+    def test_tight_cone_assignment_matches_fp32(self):
+        x = _tight_cone(8192, 128, 0.2, 0)
+        backends = ["native"] + (["triton"] if importlib.util.find_spec("triton") else [])
+        for backend in backends:
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(backend=backend, dtype=dtype):
+                    model, agreement, error = self._fit(x, dtype, True, backend)
+                    self.assertEqual(model.recipe["assignment_backend"], backend)
+                    self.assertTrue(torch.isfinite(model.centroids).all())
+                    torch.testing.assert_close(model.centroids.norm(dim=1),
+                                               torch.ones(64, device="cuda"), atol=1e-5, rtol=0)
+                    self.assertGreater(agreement, 0.985)
+                    self.assertLess(error, 4e-4)
+            # The fixture is sensitive: plain BF16 is clearly worse on the same rows.
+            with self.subTest(backend=backend, dtype="bfloat16 uncentered"):
+                _, agreement, error = self._fit(x, torch.bfloat16, False, backend)
+                self.assertLess(agreement, 0.95)
+                self.assertGreater(error, 4e-4)
+
+    def test_bias_is_the_uncentered_distance(self):
+        # One prepared assignment: the kernels' score centroid_norm - 2 x.c equals -2 x.c.
+        x = _tight_cone(1024, 64, 0.2, 1)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                q = CastQuantizer(64, dtype, center=True)
+                q.train(x)
+                q.to("cuda")
+                model = QuantizedEmeans(64, 8, nepochs=1, seed=1, spherical=True, quantizer=q,
+                                        assignment_backend="native")
+                model.begin(len(x), x[:8])
+                represented, norm = model._prepare_torch_assignment(model._centroids)
+                centroids = model._readout()
+                self.assertEqual(represented.dtype, dtype)
+                torch.testing.assert_close(represented.float(), centroids.to(dtype).float(), rtol=0, atol=0)
+                torch.testing.assert_close(norm, -2 * centroids @ q.shift, rtol=1e-6, atol=1e-6)
+                score = norm[None] - 2 * (q.compute_codes(x).float() @ represented.float().T)
+                torch.testing.assert_close(score, -2 * x @ centroids.T, atol=2e-3, rtol=0)
+
+    def test_cute_refuses(self):
+        q = CastQuantizer(16, torch.bfloat16, center=True)
+        q.train(torch.randn(4, 16))
+        q.to("cuda")
+        model = QuantizedEmeans(16, 2, spherical=True, quantizer=q, assignment_backend="native")
+        model.begin(4, torch.nn.functional.normalize(torch.randn(2, 16, device="cuda"), dim=1))
+        with mock.patch.object(type(model), "_assignment_backend",
+                               new_callable=mock.PropertyMock, return_value="cute"):
+            with self.assertRaisesRegex(ValueError, "centered CastQuantizer requires"):
+                model._prepare_torch_assignment(model._centroids)
 
 
 @unittest.skipUnless(_nvidia_ready() and torch.cuda.device_count() >= 2,
