@@ -618,7 +618,8 @@ far from the origin, where rounding would otherwise spend the few available digi
 offset. With centering, pass FP32 data or `q.compute_codes(x)`, not data you converted with `.to(...)`
 yourself. In spherical mode (since 0.2.10), the rows are centered and the centroids are not: the shared
 part of the dot product, mean · centroid, is added back in FP32, so the similarities stay those of the
-original vectors. It runs on the Triton and PyTorch assignment backends, not on CuTe.
+original vectors. It runs on the Triton and PyTorch (`assignment_backend="native"`) assignment backends,
+not on CuTe: on H100/H200, where CuTe is the automatic choice, pass `assignment_backend="triton"`.
 
 **Low dimension.** In very low dimensions (2 or 3), 16-bit formats are more likely to hurt the result, so FP32 is the safer choice: on a GPU, use `QuantizedEmeans(d, k, quantizer=None)` to keep FP32.
 
@@ -626,7 +627,7 @@ original vectors. It runs on the Triton and PyTorch assignment backends, not on 
 similarity is around 0.95, common with some text embeddings), the nearest centroids differ by less
 than BF16's rounding. The default BF16 conversion of FP32 input then mislabels rows and trains worse
 centroids. On an RX 9060 XT (d = 384, k = n / 50, average pairwise cosine 0.957), about 18% of rows
-got a different label than in FP32, and the recall of near-duplicate pairs (within the 16 nearest
+got a different label than an FP32 assignment to the same centroids, and the recall of near-duplicate pairs (within the 16 nearest
 centroids) fell from 0.78 to 0.74 at 100k rows. Native FP32 matched the CPU result. For such data, or
 for anything sensitive to borderline pairs, such as deduplication, train with a centered cast
 (0.2.10 and later), which keeps 16-bit operands:
@@ -637,8 +638,8 @@ q.train(xs[:100_000]); q.to(xs.device)              # fit the mean on a sample, 
 em = QuantizedEmeans(d, k, spherical=True, quantizer=q)
 ```
 
-In the same test it agreed with FP32 on 99.8% of the labels and gave the same pair recall as FP32 and
-the CPU (0.786 at 100k rows). It trained 1.17x to 1.28x slower than the default BF16 conversion and
+In the same test it agreed with an FP32 assignment to its centroids on 99.8% of the labels, and its pair
+recall at 100k rows was 0.786, against 0.783 for FP32 and 0.786 for the CPU. It trained 1.16x to 1.29x slower than the default BF16 conversion and
 3.2x to 6.2x faster than native FP32, `QuantizedEmeans(d, k, quantizer=None)`, which also works
 (RX 9060 XT, 200k and 1M vectors, d = 384, 3 epochs).
 
@@ -697,7 +698,7 @@ similarity, labels = em.assign(xs)            # similarity: higher is closer
 
 - `assign` returns each vector's dot product with its nearest centroid, where higher is closer, so make sure your vectors are normalized to obtain cosine similarity.
 - It works with 32-bit and 16-bit floats, not with FP8 or INT8. A centered `CastQuantizer` (see
-  Low-contrast data) needs the Triton or PyTorch assignment backend.
+  Low-contrast data) needs the Triton or PyTorch (`"native"`) assignment backend.
 - The model does not check the norm of your vectors. Vectors that are not of norm 1 are accepted silently. Their labels still follow cosine similarity, but long vectors pull their centroid harder than short ones, and the reported error and similarities are no longer cosine quantities.
 
 ## Demos and tests

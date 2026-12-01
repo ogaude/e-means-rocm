@@ -4,7 +4,7 @@ AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob
 faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
-> **Status: v0.2.9 released (tag `e-means-rocm-v0.2.9`) for RX 9000 (gfx1200), installable with
+> **Status: v0.2.10 released (tag `e-means-rocm-v0.2.10`) for RX 9000 (gfx1200), installable with
 > `pip install emeans-rocm`; synced with upstream faiss `b14b3d69`. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
@@ -293,6 +293,11 @@ Supported data per GPU and the converters are in the kernel table of the
   launch in a tight loop, same compiled kernels, same results); a non-ROCm torch (NVIDIA included) or any other
   Triton version uses Triton's own launch. `EMEANS_ROCM_FAST_LAUNCH=0` turns it off and
   `EMEANS_ROCM_CHECK_FAST_LAUNCH=1` checks every launch against Triton's own lookup.
+- **Spherical centered casts** (v0.2.10) run on the Triton and PyTorch (`"native"`) assignment
+  backends; CuTe refuses them, so on H100/H200 (where CuTe is the automatic choice) pass
+  `assignment_backend="triton"`. They have not been run on NVIDIA. The mean is fitted once by
+  `CastQuantizer.train(sample)`; data whose mean drifts far from that sample's is expected to lose
+  part of the gain (not measured).
 - **Training is not always bit-reproducible by default**, on AMD as upstream on NVIDIA. Since the
   upstream b14b3d69 sync, with the Triton backend and cluster revival on (the default, cost-based or
   mass-based), floating-point batch sums are added from label-sorted rows without atomics, up to
@@ -425,6 +430,7 @@ and the way the fork was installed.
 | **v0.2.7** | INT8 training repeats bit for bit and is 1.58× to 2.51× faster at 1M to 4M rows (exact integer code sums from label-sorted rows); determinism measured on AMD | **released** 2026-11-27 |
 | **v0.2.8** | FP8 training 1.48× to 1.91× faster at 1M to 4M rows (code-unit sums from label-sorted rows), results unchanged | **released** 2026-11-27 |
 | **v0.2.9** | Small shapes: INT8/FP8 1.08× to 1.17× faster at 200k and 1M rows, BF16 1.13× at 200k (one label sort per chunk, fast kernel launch on ROCm), results unchanged | **released** 2026-11-28 |
+| **v0.2.10** | Spherical training with a centered `CastQuantizer` for low-contrast (tight-cone) embeddings: 99.8% label agreement with FP32 (BF16 default: 82%) at 1.16× to 1.29× the BF16 default's time, 3.2× to 6.2× faster than FP32; default paths unchanged | **released** 2026-12-01 |
 
 Not scheduled on either track:
 
@@ -445,6 +451,35 @@ Not scheduled on either track:
 | MI350 (gfx950), if the cloud offers one | measure its LDS limit and lift or keep the 64 KiB cap (see Known limitations) |
 
 ### Release history
+
+**v0.2.10 (2026-12-01, tag `e-means-rocm-v0.2.10`)**: spherical centered casts.
+*Changes.* `QuantizedEmeans(d, k, spherical=True, quantizer=CastQuantizer(d, dtype, center=True))`
+is accepted (it used to raise). Rows are rounded as x − m, centroids stay uncentered, and the
+kernels' per-centroid term carries −2 m · c in FP32, so the ranked score is still −2 x · c and
+`assign` returns x · c. Triton and PyTorch (`"native"`) assignment; CuTe refuses it. Default paths are
+unchanged: the new code runs only for this combination. The e-means README explains when the
+default BF16 conversion hurts (Low-contrast data) and how to use the centered cast.
+*Results* (RX 9060 XT; unit vectors in a tight cone, average pairwise cosine 0.957, d = 384,
+k = n / 50, 5 epochs, mean fitted on the first 20k rows; near-duplicate pairs built at cosine 0.951
+to 0.961, a few overwritten by later pairs (measured range 0.85 to 0.961); pair recall = the pair found
+within the 16 nearest centroids of either row). Label agreement with an FP32 assignment to the
+model's own centroids: BF16 default 0.810 / 0.824 / 0.827 at 20k / 100k / 200k rows, centered BF16 0.998 at
+all three. Pair recall at the same sizes: BF16 default 0.847 / 0.742 / 0.685, centered BF16
+0.902 / 0.786 / 0.725, native FP32 0.896 / 0.783 / 0.727, CPU `NumpyEmeans` 0.891 / 0.786 / 0.731.
+Speed (3 epochs, d = 384, k = n / 50, median of three rounds after a warm-up, synchronized):
+centered BF16 0.107 s at 200k and 1.17 s at 1M rows, against 0.083 s and 1.01 s for the BF16
+default (1.29× and 1.16× slower) and 0.338 s and 7.22 s for native FP32 (3.2× and 6.2× faster).
+Two Triton runs with the same seed give bit-identical centroids (BF16 and FP16, 200k × 384); PyTorch
+backend runs differ, as for its other paths. Tests: 394 passed and 88 skipped on gfx1200
+(three new tests: tight-cone accuracy against FP32 for FP16/BF16 on both backends, the bias formula, the CuTe
+refusal); 398 passed with graph replay; 293 passed with the GPU hidden.
+*Hypotheses.* The extra 16-29% training time is the separate centering pass when rows are
+encoded, decoding the codes for the statistics and the split path on the host (the device split
+writer takes uncentered casts only); not profiled.
+*Issues.* Not run on NVIDIA (999.3) or with CuTe. The tight-cone gain was measured on synthetic
+data; the emeans-dify corpus that showed the problem (recall 0.46 against 0.85 on CPU at 100k
+rows) has not been re-run with it. Automatic `Emeans` keeps the uncentered BF16 default (no mean
+to fit without a sample), so callers opt in.
 
 **v0.2.9 (2026-11-28, tag `e-means-rocm-v0.2.9`)**: small shapes, host side.
 *Changes.* On the INT8/FP8 path, each chunk sorts its labels once, for the revival statistics
