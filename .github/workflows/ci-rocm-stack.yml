@@ -4,6 +4,9 @@
 # assembly, LDS fit of every launch configuration, INT8 compile). They need AMD's ROCm
 # Triton build: upstream Triton from PyPI lays several AMD configurations out above 64 KiB.
 # The stack installs to about 6.6 GB, so this runs weekly and on demand, not on every push.
+# Two stacks: the recorded one (torch 2.14.0, Triton 3.8.0) and torch 2.15.0 with Triton 3.9.0
+# (fast launch verified there since v0.2.11). The Triton 3.9 warning about an unset
+# enable_fp_fusion is an error, so a launch or compile that leaves it unset fails here.
 name: CI (ROCm stack)
 
 on:
@@ -16,12 +19,20 @@ permissions:
 
 env:
   AMD_INDEX: https://stable.repo.amd.com/rocm/whl-next/
-  TORCH_SPEC: torch[device-gfx1200]==2.14.0+rocm10.1.0  # the recorded development stack (README)
 
 jobs:
   gpu-free-tests:
+    name: gpu-free-tests (${{ matrix.stack }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stack: torch 2.14 / Triton 3.8  # the recorded development stack (README)
+            torch_spec: torch[device-gfx1200]==2.14.0+rocm10.1.0
+          - stack: torch 2.15 / Triton 3.9
+            torch_spec: torch[device-gfx1200]==2.15.0+rocm10.1.0
     steps:
       - name: Free disk space for the ROCm wheels
         run: |
@@ -37,6 +48,7 @@ jobs:
       - name: Install the ROCm torch and Triton, faiss-cpu, numpy, pytest
         env:
           UV_NO_CACHE: "1"
+          TORCH_SPEC: ${{ matrix.torch_spec }}
         run: |
           uv venv .venv --python 3.14
           uv pip install --python .venv --index-url "$AMD_INDEX" "$TORCH_SPEC"
@@ -52,4 +64,6 @@ jobs:
         working-directory: tests
         env:
           ROCR_VISIBLE_DEVICES: ""
-        run: ../.venv/bin/python -m pytest -q -rfE $(ls *e_means*.py | grep -v -e utils -e conditions)
+        run: >-
+          ../.venv/bin/python -m pytest -q -rfE -W "error:TRITON_DEFAULT_FP_FUSION:UserWarning"
+          $(ls *e_means*.py | grep -v -e utils -e conditions)
