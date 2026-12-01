@@ -327,7 +327,10 @@ Supported data per GPU and the converters are in the kernel table of the
   FP8 code units are summed from label-sorted rows instead of with atomics. Revival off,
   d < 128 and d > 4,096 are not measured.
   `torch.use_deterministic_algorithms(True)` makes runs identical on every path measured,
-  including INT8.
+  including INT8. Re-measured on v0.2.11 with both tested stacks (torch 2.14 with Triton 3.8,
+  torch 2.15 with Triton 3.9): all 32 supported configurations of the matrix repeated bit for bit
+  (four runs each, two processes, with and without deterministic mode), and Triton 3.9 gave the
+  same centroids as 3.8 in every one.
 
 ## Development
 
