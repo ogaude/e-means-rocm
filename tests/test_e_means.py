@@ -241,6 +241,21 @@ class TestAddRowsAt(unittest.TestCase):
                         np.testing.assert_array_equal(got, expected)
 
 
+class TestFewerRowsThanCentroids(unittest.TestCase):
+    """e-means-rocm: train() with sampled init needs n >= k; upstream fails with an IndexError."""
+
+    def test_sampled_init_needs_k_rows(self):
+        x = np.random.default_rng(0).standard_normal((10, 8)).astype("float32")
+        with self.assertRaisesRegex(ValueError, r"at least k rows \(got 10\); pass init_centroids"):
+            Emeans(8, 16, nepochs=2).train(x)
+        centroids, _ = Emeans(8, 10, nepochs=2).train(x)  # n == k still trains
+        self.assertEqual(centroids.shape, (10, 8))
+        init = np.random.default_rng(1).standard_normal((16, 8)).astype("float32")
+        centroids, _ = Emeans(8, 16, nepochs=2).train(x, init)  # explicit init: k > n trains
+        self.assertEqual(centroids.shape, (16, 8))
+        self.assertTrue(np.isfinite(centroids).all())
+
+
 class TestEmeans(EmeansReferenceContracts, unittest.TestCase):
     def reference_arrays(self):
         return [("numpy", lambda values, dtype="float32": np.asarray(values, dtype=dtype))]

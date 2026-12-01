@@ -333,6 +333,24 @@ def _cpu_gloo_replica(rank, rendezvous, numpy_state=False):
         dist.destroy_process_group()
 
 
+class TestTorchFewerRowsThanCentroids(unittest.TestCase):
+    """e-means-rocm: train() with sampled init needs n >= k (upstream: a tensor shape error)."""
+
+    def test_sampled_init_needs_k_rows(self):
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                x = torch.randn(10, 8, device=device, generator=torch.Generator(device).manual_seed(0))
+                with self.assertRaisesRegex(ValueError, r"at least k rows \(got 10\)"):
+                    Emeans(8, 16, nepochs=2).train(x)
+                centroids, _ = Emeans(8, 10, nepochs=2).train(x)
+                self.assertEqual(tuple(centroids.shape), (10, 8))
+                init = torch.randn(16, 8, device=device, generator=torch.Generator(device).manual_seed(1))
+                centroids, _ = Emeans(8, 16, nepochs=2).train(x, init)
+                self.assertEqual(tuple(centroids.shape), (16, 8))
+                self.assertTrue(torch.isfinite(centroids).all())
+
+
 class TestTorchEmeans(EmeansReferenceContracts, unittest.TestCase):
     @unittest.skipUnless(torch.distributed.is_available() and
                          torch.distributed.is_gloo_available(), "Gloo unavailable")

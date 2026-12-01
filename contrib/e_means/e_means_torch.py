@@ -22,6 +22,7 @@ from .device_profile import (
     amd_native_reduced_supported, amd_triton_supported, graph_replay_supported, is_rocm)
 
 from .base import (
+    _require_rows_for_sampled_init,
     _FLOAT32_COUNT_LIMIT,
     _EmeansBase,
     _INIT_USAGE,
@@ -1428,6 +1429,7 @@ class Emeans(_EmeansBase):
         self._resolve_assignment_backend(x)
         self._execution_backend.require_training(device)
         if init_centroids is None:
+            _require_rows_for_sampled_init(n, self.k)
             init_centroids = (
                 x
                 if n == self.k

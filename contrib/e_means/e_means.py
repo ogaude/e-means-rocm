@@ -11,6 +11,7 @@ import numpy as np
 import faiss
 
 from .base import (
+    _require_rows_for_sampled_init,
     _FLOAT32_COUNT_LIMIT,
     _EmeansBase,
     _INIT_USAGE,
@@ -830,6 +831,7 @@ class NumpyEmeans(_EmeansBase):
         x = np.ascontiguousarray(x, dtype="float32")
         n = len(x)
         if init_centroids is None:
+            _require_rows_for_sampled_init(n, self.k)
             init_centroids = (
                 x
                 if n == self.k

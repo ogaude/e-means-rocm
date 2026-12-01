@@ -77,6 +77,19 @@ _BATCH_LAWS = {
 _ALPHA_LAW = (0.8244, -0.4617, 0.9003, -0.4498, -0.1057)
 
 
+def _require_rows_for_sampled_init(n, k, rows="rows"):
+    """e-means-rocm: train() samples its k initial centroids from k distinct rows.
+
+    With fewer rows than centroids the sampled init had n rows for k centroids and failed later with
+    an unrelated IndexError (NumPy) or shape error (PyTorch), as upstream does. Caller-supplied
+    init_centroids are unaffected: training k > n from them works.
+    """
+    if n < k:
+        raise ValueError(
+            f"train() samples the {k} initial centroids from distinct rows, so it needs at least "
+            f"k {rows} (got {n}); pass init_centroids, or use k <= {n}")
+
+
 def _round_power_of_two(value):
     """Round a positive value to the nearest power of two."""
     if value <= 1:

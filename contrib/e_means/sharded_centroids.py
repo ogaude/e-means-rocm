@@ -12,7 +12,7 @@ import inspect
 import torch
 import torch.distributed as dist
 
-from .base import _REMOVAL_THRESHOLD, _SPLIT_GAIN, _divisibility_error, _epoch_seed, _resolve_recipe, _same_operation
+from .base import _require_rows_for_sampled_init, _REMOVAL_THRESHOLD, _SPLIT_GAIN, _divisibility_error, _epoch_seed, _resolve_recipe, _same_operation
 from .e_means_quantized import QuantizedEmeans, check_codec_fit, statistics_values
 from .e_means_torch import _accumulate_removal_rows, _closing_centroid_values, _torch_generator
 from .e_means_distributed import _check_group
@@ -930,6 +930,7 @@ class EmeansShardedCentroids(QuantizedEmeans):
         self._execution_backend.require_training(x.device)
         n = len(x) * self._group_size
         if init_centroids is None:
+            _require_rows_for_sampled_init(len(x), self.k, "rows on each rank")
             if not self._automatic and self.quantizer is not None:
                 try:
                     check_codec_fit(self._group, self.quantizer, x.device)
