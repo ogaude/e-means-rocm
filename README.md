@@ -81,8 +81,8 @@ error. Reinstall with `python -m pip install .` after changes, or work through t
 
 ## Integrations
 
-Projects that use this port. Each is maintained in its own repository and pins the emeans-rocm
-version it was tested with; see their releases for versions.
+Projects that use this port. Each is maintained in its own repository, which states the
+emeans-rocm version it needs.
 
 | Project | For | What it provides |
 |---|---|---|
