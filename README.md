@@ -79,6 +79,20 @@ overwrite files in the clone.
 `emeans_rocm` at build time, which an editable install cannot do, so the build stops with an
 error. Reinstall with `python -m pip install .` after changes, or work through the symlink.
 
+## Integrations
+
+Projects that use this port. Each is maintained in its own repository and pins the emeans-rocm
+version it was tested with; see their releases for versions.
+
+| Project | For | What it provides |
+|---|---|---|
+| [emeans-haystack](https://github.com/ogaude/emeans-haystack) | Haystack 3.x | e-means clustering components (`pip install emeans-haystack`) |
+| [emeans-dify](https://github.com/ogaude/emeans-dify) | Dify | Dedup, clustering and diversity rerank through a CPU/ROCm sidecar and two Dify plugins |
+
+Several releases here answered their reports: the pre-flight checks of v0.2.2 came from
+emeans-haystack, the spherical centered casts of v0.2.10 and the k > n error of v0.2.11 from
+emeans-dify (see Roadmap and Release history).
+
 ## Target GPUs
 
 | Family | Architecture | Example GPUs | FP32 / FP16 / BF16 | INT8 | FP8 (E4M3) |
@@ -436,8 +450,8 @@ could be released without waiting for cloud access, and the later versions moved
 
 **Integration track**
 
-These came from a downstream integration of e-means, which had to work around missing checks
-and the way the fork was installed.
+These came from the downstream integrations (see Integrations), starting with emeans-haystack,
+which had to work around missing checks and the way the fork was installed.
 
 | Release | Scope | Status |
 |---|---|---|
