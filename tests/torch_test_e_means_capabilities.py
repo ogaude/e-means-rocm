@@ -240,6 +240,32 @@ class MemoryEstimateTest(unittest.TestCase):
                 self.assertGreaterEqual(estimate, peak)
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_bound_holds_when_half_the_centroids_move_at_once(self):
+        n, d, k = 40_000, 2048, 32_768
+        for dtype in (torch.float32, torch.float16):
+            with self.subTest(dtype=dtype):
+                def model():
+                    return QuantizedEmeans(d, k, quantizer=None, nepochs=1, batch_size=1024,
+                                           unused_threshold=0.1, assignment_backend="triton",
+                                           capture_assignments=False)
+
+                estimate = memory_estimate(model(), n, dtype, "cuda")
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                base = torch.cuda.memory_allocated()
+                x = torch.randn(n, d, device="cuda", dtype=dtype)
+                init = x[:k].clone()
+                init[k // 2:] = 100  # far from every row: unused, so revived
+                torch.cuda.reset_peak_memory_stats()
+                trained = model()
+                trained.train(x, init)
+                torch.cuda.synchronize()
+                peak = torch.cuda.max_memory_allocated() - base
+                self.assertGreater(int(trained.n_splits), k // 4)
+                del x, init, trained
+                self.assertGreaterEqual(estimate, peak)
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_cast_bound_holds_against_measured_peak(self):
         for n, d, k in ((20_000, 32, 64), (200_000, 64, 1024), (100_000, 768, 512)):
             for dtype in FLOATING:

@@ -211,7 +211,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     The bound adds the input, per-row buffers (shuffle order, captured labels),
     centroid state, the statistics workspace, and the largest of three phases that do
     not overlap: one assignment chunk of a batch (gathered and converted rows, native
-    distance tiles, revival temporaries), the centroid update, and the closing pass's
+    distance tiles, revival temporaries), the centroid update or revival split, and the closing pass's
     partial sums (many centroids, small batches). It adds BLAS workspaces measured on
     ROCm, then a 25% margin on everything but the input. A centered cast adds the
     FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
@@ -294,7 +294,8 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         # A block's distance tile is still held while the next block's is computed.
         batch_rows += rows * min(k, 2 * model.centroid_chunk_size) * 4
         total += _ADDMM_WORKSPACE
-    update = 0
+    # TorchBackend.split: 32 bytes per coordinate of the moved centroids, at most half of k.
+    update = 16 * k * d
     if (backend == "native" or d > 4096 or dtype in _torch_dtypes()[1]
             or batch > _FLOAT32_COUNT_LIMIT):
         # Revival statistics in PyTorch, not in the fused Triton kernel: three FP32 temporaries
