@@ -213,19 +213,20 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     centroid state, the statistics workspace, and the largest of four phases that do
     not overlap: the shuffle of an epoch, one assignment chunk of a batch (gathered and converted rows, native
     distance tiles, revival temporaries), the centroid update or revival split, and the closing
-    pass's partial sums. With captured labels it adds the records of the revival checks, which
-    grow with the centroids and the number of batches. It adds BLAS workspaces measured on
+    pass's partial sums. With captured labels, ``closing_handover`` and the default
+    revival it adds the records of the revival checks, which grow with the centroids and the
+    number of batches. It adds BLAS workspaces measured on
     ROCm, then a 25% margin on everything but the input. A centered cast adds the
     FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
     (``CastQuantizer.train``) happens before ``train`` and is not counted. FP8, INT8 and
     custom quantizers (a ValueError) and several GPUs are not covered.
 
     The bound is on allocated bytes (``torch.cuda.max_memory_allocated``). PyTorch's
-    allocator reserves more than that, so leave free memory above it. Graph replay (the
+    allocator reserves more than that: leave 25% above the estimate, or 50% with graph replay. Graph replay (the
     default on NVIDIA, opt-in on ROCm) keeps its own memory pool and CuTe its row
     workspaces; neither is counted. Returns 0 for a CPU device, also without
-    PyTorch installed. Raises a RuntimeError like training if the representation is not
-    supported there, including "not supported: torch is not installed" for a GPU device.
+    PyTorch installed. Raises a RuntimeError where training would refuse the
+    representation, including "not supported: torch is not installed" for a GPU device.
     ``dtype`` and ``device`` may be given as strings, as for ``supported``.
     """
     if _device_type(device) != "cuda":

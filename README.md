@@ -4,7 +4,7 @@ AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob
 faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
-> **Status: v0.2.11 released (tag `e-means-rocm-v0.2.11`) for RX 9000 (gfx1200), installable with
+> **Status: v0.2.12 released (tag `e-means-rocm-v0.2.12`) for RX 9000 (gfx1200), installable with
 > `pip install emeans-rocm`; synced with upstream faiss `b14b3d69`. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
@@ -274,7 +274,7 @@ refused, but upstream's NVIDIA inline assembly does not run correctly on AMD. Mo
 | FP8 (v0.2) | FP8 (E4M3) assignment on the families with a native E4M3 matrix instruction, gfx950 and gfx120x. The scaled split's NVIDIA-only `libdevice.ldexp` is replaced on AMD by an exact power-of-two multiply (bit-identical to `torch.ldexp`). gfx942 and gfx11xx refuse FP8 with an error. |
 | Upstream sync (v0.2.6) | faiss `b14b3d69` brought new PTX (revival statistics, the FP64 split step), now plain Triton arithmetic with fusion off (bit-equal to PyTorch on gfx1200); 12 new kernels checked for LDS (`tools/rocm_probe/lds_sweep.py`); an NVIDIA "SM90" batch-sum rule that also matched CDNA no longer does; NumPy fallbacks for three faiss C++ helpers missing from faiss-cpu 1.16.0; INT8/FP8 revival statistics in the fused Triton kernel, codes decoded there, instead of PyTorch scatter-adds. |
 | Tuning | Per-family settings in `triton_assignment.py`, tuned on RDNA4: `_AMD_DIRECT_CONFIGS` (FP32, FP16/BF16, FP8), `_AMD_INT8_CONFIGS` with `_AMD_INT8_SMALL_CONFIGS` (batches up to 4,096 rows; 2,048 at d = 256), `_AMD_SPLIT_K_MAX_ROW_BLOCKS`, and since v0.2.6 `_AMD_DIRECT_SECOND_CONFIGS` / `_AMD_INT8_SECOND_CONFIGS` for launches that also return the second-nearest distance. gfx950 gets a cap to fit 64 KiB of LDS (`_AMD_DIRECT_CONFIGS["cdna4"]`, `_AMD_SPLIT_K_STAGES`). Other families keep the NVIDIA-fitted settings; `_direct_config` is the one place the launcher's choice is made. Gains are under Results. |
-| Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train`. New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
+| Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
 | Graph replay | Training uses the eager loop on ROCm (same results, only speed differs); `EMEANS_ROCM_GRAPH_REPLAY=1` opts in to replay. |
 | Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included. One upstream IVF test made robust to OpenBLAS builds. |
 
@@ -465,6 +465,7 @@ which had to work around missing checks and the way the fork was installed.
 | **v0.2.9** | Small shapes: INT8/FP8 1.08× to 1.17× faster at 200k and 1M rows, BF16 1.13× at 200k (one label sort per chunk, fast kernel launch on ROCm), results unchanged | **released** 2026-11-28 |
 | **v0.2.10** | Spherical training with a centered `CastQuantizer` for low-contrast (tight-cone) embeddings: 99.8% label agreement with FP32 (BF16 default: 82%) at 1.16× to 1.29× the BF16 default's time, 3.2× to 6.2× faster than FP32; default paths unchanged | **released** 2026-12-01 |
 | **v0.2.11** | Triton 3.9 (torch 2.15.0+rocm10.1.0) with fast launch; explicit FP fusion, so the default change Triton 3.9 announces for 3.10 should not change results; a clear error for k > n; results unchanged in Triton's default environment | **released** 2026-12-01 |
+| **v0.2.12** | `memory_estimate()` covers `CastQuantizer`, centered or not, and counts memory it missed (many centroids with captured labels, native backend, more than 4,096 dimensions, raw byte and FP8 rows, shuffle, `check_finite`, `max_points_per_centroid`); training unchanged | **released** 2026-12-06 |
 
 Not scheduled on either track:
 
@@ -485,6 +486,77 @@ Not scheduled on either track:
 | MI350 (gfx950), if the cloud offers one | measure its LDS limit and lift or keep the 64 KiB cap (see Known limitations) |
 
 ### Release history
+
+**v0.2.12 (2026-12-06, tag `e-means-rocm-v0.2.12`)**: `memory_estimate` covers cast quantizers and
+counts memory it missed.
+*Changes.* `memory_estimate` accepts a `QuantizedEmeans` with a `CastQuantizer`, centered or not. The
+cast need not be trained, so the check can run before the data is on the GPU; fitting the cast is not
+counted. A centered cast adds the FP32 rows it centers and decodes, one assignment chunk at a time. FP8,
+INT8 and custom quantizers (`CastQuantizer` subclasses included) still raise a `ValueError`.
+*Fixed.* The estimate is meant as an upper bound, but could be below the real peak. It now also counts:
+the closing pass's two FP64 partial-sum buffers (many centroids, with captured assignments and the default
+cost-based revival); the second distance tile the native backend holds when k is above
+`centroid_chunk_size` (4,096 by default); the temporaries of the revival statistics where they run in
+PyTorch instead of the fused Triton kernel (native backend, more than 4,096 dimensions, raw INT8/UINT8
+rows); the INT64 sums of raw INT8/UINT8 rows and the FP32 copy of raw FP8 rows; and the FP64 sums of batches
+above 2^24 rows. Such batches also run the revival statistics in PyTorch, with Triton too. The temporaries of
+a revival split are counted for up to half of the centroids moving in one check. With captured assignments,
+`closing_handover` and cost-based revival (all defaults) it counts the records of the revival checks, which were
+the largest gap: every check (one per 5 batches) keeps up to 16 bytes per centroid, and the closing pass copies
+and sorts them. It also
+counts the scratch memory of the epoch shuffle, the decoded rows of a cast with `unused_threshold=0`, the
+`check_finite=True` scan and the copy that `max_points_per_centroid` makes. INT8 and UINT8 rows with `Emeans`
+now raise a `RuntimeError`, since training refuses them. Most estimates for the settings above go up, so a
+caller that compares them with a memory limit may now refuse a run it used to accept. With a small
+`max_points_per_centroid` they can go down, because only the subset is trained on. Training code is unchanged.
+*Results* (RX 9060 XT, torch 2.14.0+rocm10.1.0, Triton 3.8.0; peak of PyTorch's allocator, input
+included, each run in a fresh process). The estimate was never below the peak in 578 runs, 354 with Triton
+and 224 native (median 1.21×, range 1.01× to 2.96×; 7 runs above 1.70×):
+
+| Runs | What | Estimate / peak |
+|---|---|---|
+| 368 | Chosen shapes: up to 1M × 1024, 2M × 384 and 200k × 6144 with Triton, 1M × 1536 and 2M × 384 native; 64 to 65,536 centroids; six with batches of 17 or 18 million rows | 1.04× to 1.64× |
+| 150 | Settings drawn at random: 20k to 7.4M vectors, 4 to 3,072 dimensions, 4 to 50,516 centroids, with and without casts, captured assignments, `check_finite` and `max_points_per_centroid` | 1.01× to 1.85× |
+| 41 | Revival records, revival off, `check_finite`, subsets | 1.06× to 2.96× |
+| 19 | Half of the initial centroids far from the data, so that many move at once; no captured assignments | 1.27× to 1.70× |
+
+The peaks of the first group were measured while the formula was being extended; its estimates were then
+recomputed with the final code (training code did not change). v0.2.11 covers 143 of those 368 runs and was too
+low in 83, by up to 30%; many of the shapes were chosen to show the gaps. Of the random runs it covers 55 (no
+quantizer, no `max_points_per_centroid`) and was too low in 17, by up to 67%. The largest gaps are in the group of
+41: up to 90%. Examples with FP32 rows, the first two from that group and the others from the 368:
+
+| Model | Vectors, centroids | Backend | Epochs, batch | v0.2.11 | v0.2.12 | Measured peak |
+|---|---|---|---|---|---|---|
+| `Emeans` | 1M × 64, 65,536 | Triton | 2, 1,024 | 495 MiB | 2,240 MiB | 1,798 MiB |
+| `Emeans` | 1M × 8, 65,536 | Triton | 6, 1,024 | 141 MiB | 1,745 MiB | 1,476 MiB |
+| `Emeans` | 400k × 64, 32,768 | Triton | 2, default | 251 MiB | 344 MiB | 288 MiB |
+| `Emeans` | 1M × 128, 65,536 | Triton | 2, default | 1,001 MiB | 1,284 MiB | 1,082 MiB |
+| `Emeans` | 400k × 64, 32,768 | native | 2, default | 691 MiB | 1,013 MiB | 801 MiB |
+| `quantizer=None` | 1M × 1024, 1,000 | native | default | 5,108 MiB | 5,756 MiB | 5,345 MiB |
+| `quantizer=None` | 200k × 6144, 500 | Triton | default | 5,495 MiB | 6,455 MiB | 6,099 MiB |
+
+Centroid hashes of 12 trainings (FP32, FP16, BF16, spherical BF16, INT8, FP8 at 200k × 64 and 1M × 128,
+3 epochs) are identical to v0.2.11's on Triton 3.8.0 and 3.9.0. Tests: 403 passed and 88 skipped on gfx1200
+with Triton 3.8 (407 with graph replay, 295 with the GPU hidden), 403 with Triton 3.9 with every fast
+launch checked; seven new tests.
+*Hypotheses.* The earlier tests missed the gaps probably because their shapes were small, none combined many
+centroids with small batches and captured assignments, and they measure many cases in one process: PyTorch's
+32 MiB BLAS workspace is already allocated after the first case and no longer counts in the peak.
+*Issues.* The estimate bounds allocated memory. PyTorch's allocator reserves more than that, so a run can fail
+with exactly the estimated memory free. With the allocator capped at the estimate, 138 of 158 settings trained (the
+150 random ones and 8 chosen); 152 did with 11% more and all 158 with 25% more. The six that needed the 25% have
+estimates below 500 MiB. With graph replay, 33 of 57 settings trained at the estimate, 45 with 11% more, 52 with 25%
+and all with 50%. With many centroids and small batches the revival
+records can dominate; `closing_handover=False` or `capture_assignments=False` avoids them (1M × 64, 65,536
+centroids, batches of 1,024: 453 and 446 MiB instead of 1,798). Graph replay (the default on NVIDIA, opt-in on
+ROCm) keeps its own memory pool, which is why it needs more, and CuTe keeps row workspaces; neither is counted. The margin is thin in places:
+1.01× to 1.02× in two random runs with `max_points_per_centroid`, 1.03× with a cast at 600k × 1024, 1.04× on the native backend at 2M × 384 and
+1M × 1536. It is loose where many centroids could move but probably few do: 2.96× with FP16 rows and 2.12× with a centered
+cast at 1M × 64, 65,536 centroids and batches of 1,024. With revival off it was up to 1.85× in small runs. The estimate comes from reading the code and from these
+measurements, so a setting outside them can still exceed it. All these runs were made with Triton 3.8 only; on
+3.9 the test suite checks smaller shapes. Not measured: NVIDIA, CuTe, other AMD GPUs, more than 65,536 centroids,
+deterministic mode. FP8 and INT8 quantizers and several GPUs are not covered.
 
 **v0.2.11 (2026-12-01, tag `e-means-rocm-v0.2.11`)**: Triton 3.9, explicit FP fusion, k > n.
 *Changes.* Fast kernel launch now also runs with Triton 3.9.x (torch 2.15.0+rocm10.1.0). Triton 3.9
@@ -517,7 +589,7 @@ suite after the change took 10 min 21 s, the next ones 1 min 44 s. Triton's cach
 kernel's source line (`JITFunction.cache_key`), and the change moved the kernels in
 `triton_assignment.py`; that this caused the recompile is likely (the first run printed 2,455
 compile-time warnings, the next 8) but not tested on its own. Triton 3.10 is untested, and
-fast launch is off there. NVIDIA is not run (999.3).
+fast launch is off there. NVIDIA is not run.
 
 **v0.2.10 (2026-12-01, tag `e-means-rocm-v0.2.10`)**: spherical centered casts.
 *Changes.* `QuantizedEmeans(d, k, spherical=True, quantizer=CastQuantizer(d, dtype, center=True))`
@@ -543,7 +615,7 @@ refusal); 398 passed with graph replay; 293 passed with the GPU hidden.
 *Hypotheses.* The extra 16-29% training time is the separate centering pass when rows are
 encoded, decoding the codes for the statistics and the split path on the host (the device split
 writer takes uncentered casts only); not profiled.
-*Issues.* Not run on NVIDIA (999.3) or with CuTe. The tight-cone gain was measured on synthetic
+*Issues.* Not run on NVIDIA or with CuTe. The tight-cone gain was measured on synthetic
 data; the emeans-dify corpus that showed the problem (recall 0.46 against 0.85 on CPU at 100k
 rows) has not been re-run with it. Automatic `Emeans` keeps the uncentered BF16 default (no mean
 to fit without a sample), so callers opt in.
@@ -567,9 +639,9 @@ parameters (21 specialized) against the micro-benchmark kernel's 13 (10), and CP
 colder. BF16's 1.13× at 200k × 64 is about twice its measured launch saving; part of it is
 probably v0.2.8's noisy BF16 rounds at that shape (0.066, 0.038, 0.037 s). Most of the remaining host time is assumed to be
 PyTorch op dispatch (op counts and a cProfile).
-*Issues.* Fast launch is verified on Triton 3.8.x only; other versions fall back (backlog 999.4).
-NVIDIA paths are not run on hardware (999.3); the fast path is off there. Small shapes remain
-slower than v0.2.5 (999.2). FP32 at 200k × 64 was noisy in both versions (0.047 to 0.094 s
+*Issues.* Fast launch is verified on Triton 3.8.x only; other versions fall back.
+NVIDIA paths are not run on hardware; the fast path is off there. Small shapes remain
+slower than v0.2.5. FP32 at 200k × 64 was noisy in both versions (0.047 to 0.094 s
 and 0.044 to 0.186 s per round), so its 0.94× is not a measured regression. Tests: 391 passed
 and 88 skipped on gfx1200 (395 with graph replay; 391 with every launch checked against
 Triton's lookup; 293 with the GPU hidden).

@@ -202,6 +202,7 @@ em = Emeans(64, 1024, nepochs=5, seed=0)   # d and k, then any of the settings b
 | `assignment_chunk_size` | depends on the input | Rows searched at once. Memory and speed impact only |
 | `centroid_chunk_size` | `4096` | Centroids searched at once, PyTorch kernels only |
 | `capture_assignments` | `True` | Keeps each vector's label from the last pass (8 bytes per vector) |
+| `closing_handover` | `True` | With captured labels and the default revival, vectors whose centroid moved during the last pass are assigned again at the end. Keeps up to 16 bytes per centroid for every 5 batches, and sorts them at the end: with many centroids and small batches, `False` saves memory |
 | `spherical` | `False` | Keeps the centroids on the unit sphere, for cosine similarity |
 | `check_finite` | `False` | Makes `train` and `accumulate` raise `ValueError` on NaN or infinite input (one pass over the data and one GPU synchronization per call) |
 
@@ -245,7 +246,7 @@ What to do on GPU depends on what fits in its memory: the data, the centroids, o
 
 ### Data and centroids fit on 1 GPU
 Put the data on the GPU and call `train`. The last pass keeps every vector's label (8 bytes per vector, turned off by `capture_assignments=False`), and training ends with the exact closing mean. The GPU must hold the
-data, the centroids with their running sums, the labels and a small working buffer. CuTe keeps up to four row-workspace bindings per prepared centroid set (about 4 × chunk × d × 2 bytes, ~0.5 GiB at d = 3072 with the default chunk); a CUDA graph captured by the caller must keep the bindings it captured alive until it is reset.
+data, the centroids with their running sums, the labels and a small working buffer. CuTe keeps up to six row-workspace bindings per prepared centroid set (about 6 × chunk × d × 2 bytes, ~0.75 GiB at d = 3072 with the default chunk); a CUDA graph captured by the caller must keep the bindings it captured alive until it is reset.
 
 ```python
 import numpy as np, torch
@@ -276,7 +277,8 @@ from faiss.contrib.e_means import supported, memory_estimate
 supported("cuda", torch.bfloat16)                    # "triton" on an RX 9000 or A100
 supported("cuda", torch.float8_e4m3fn, spherical=True)   # None: spherical needs FP32/FP16/BF16
 em = Emeans(64, 1024)
-if memory_estimate(em, len(x), torch.float32, "cuda") < torch.cuda.mem_get_info()[0]:
+free = torch.cuda.mem_get_info()[0]
+if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch reserves more than it uses
     centroids, labels = em.train(torch.from_numpy(x).cuda())
 ```
 
@@ -296,9 +298,13 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < torch.cuda.mem_get_info(
   `CastQuantizer` (centered or not) on one GPU. The cast does not have to be trained yet, so you can
   ask before the data is on the GPU; fitting it is not counted. The estimate includes the data itself
   (`include_input=False` leaves it out) and BLAS workspaces measured on ROCm, and adds a 25% margin.
-  On an RX 9060 XT it was 1.05× to 1.63× the measured peak in 224 runs (20,000 × 32 to
-  1M × 1024 and 2M × 384 vectors, 64 to 65,536 centroids, Triton and native), loosest on small runs.
-  FP8, INT8 and custom quantizers raise a `ValueError`; `max_points_per_centroid` is not covered.
+  On an RX 9060 XT it was never below the measured peak in 578 runs (150 of them with settings drawn at random),
+  median 1.21× and 1.01× to 2.96×. It is loosest with many centroids, small batches and captured labels, probably
+  because few centroids move. It bounds allocated memory, and PyTorch reserves more: with its
+  allocator capped at the estimate 138 of 158 settings trained, and all did with 25% more (the `0.8` above). Graph
+  replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm) and CuTe's row workspaces are not
+  counted; with replay, 57 of 57 settings trained with 50% more. It comes from the code and these measurements, so leave some room for settings outside them too. FP8,
+  INT8 and custom quantizers raise a `ValueError`; INT8 and UINT8 rows need `QuantizedEmeans`.
 
 
 ### Data too big for memory
