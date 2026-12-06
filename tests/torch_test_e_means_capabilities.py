@@ -15,6 +15,8 @@ from faiss.contrib.e_means import Emeans, QuantizedEmeans, memory_estimate, supp
 from faiss.contrib.e_means import capabilities
 from faiss.contrib.e_means.torch_backend import CuteBackend, TritonBackend
 from faiss.contrib.e_means.quantizer import CastQuantizer
+from faiss.contrib.e_means.quantizer_fp8 import Fp8Quantizer
+from faiss.contrib.e_means.quantizer_int8 import Int8Quantizer
 from torch_test_e_means_backend_selection import amd, nvidia
 from e_means_gpu_conditions import triton_gpu
 
@@ -154,13 +156,84 @@ class SupportedMatchesTrainingTest(unittest.TestCase):
 
 class MemoryEstimateTest(unittest.TestCase):
 
-    def test_cpu_is_zero_and_quantizer_is_refused(self):
+    def test_cpu_is_zero_and_other_quantizers_are_refused(self):
+        class Custom(CastQuantizer):
+            pass
+
         self.assertEqual(memory_estimate(Emeans(8, 4), 100, torch.float32, "cpu"), 0)
-        model = QuantizedEmeans(8, 4, quantizer=CastQuantizer(8, torch.bfloat16))
-        with self.assertRaises(ValueError):
-            memory_estimate(model, 100, torch.float32, "cuda:0")
+        for quantizer in (Fp8Quantizer(8), Int8Quantizer(8), Custom(8, torch.bfloat16)):
+            with self.subTest(quantizer=type(quantizer).__name__):
+                model = QuantizedEmeans(8, 4, quantizer=quantizer)
+                self.assertEqual(memory_estimate(model, 100, torch.float32, "cpu"), 0)
+                with self.assertRaisesRegex(ValueError, type(quantizer).__name__):
+                    memory_estimate(model, 100, torch.float32, "cuda:0")
+        with self.assertRaisesRegex(ValueError, "d=4"):
+            memory_estimate(QuantizedEmeans(8, 4, quantizer=CastQuantizer(4, torch.bfloat16)),
+                            100, torch.float32, "cuda:0")
         with self.assertRaises(ValueError):
             memory_estimate(Emeans(8, 4), 0, torch.float32, "cuda:0")
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_closing_piece_matches_the_kernel(self):
+        from faiss.contrib.e_means import triton_assignment
+
+        self.assertEqual(capabilities._CLOSING_PIECE, triton_assignment._CLOSING_PIECE)
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_cast_terms(self):
+        n, d, k = 1_000_000, 1024, 1000
+
+        def estimate(quantizer, dtype=torch.float32, n=n, **options):
+            return memory_estimate(QuantizedEmeans(d, k, quantizer=quantizer, **options),
+                                   n, dtype, "cuda", include_input=False)
+
+        def cast(center):  # Untrained: the estimate comes before the data is on the GPU.
+            return CastQuantizer(d, torch.bfloat16, center=center)
+
+        for batch, chunk in ((32_768, 32_768), (262_144, 65_536)):  # chunk = 2**26 / d
+            with self.subTest(batch=batch):
+                options = dict(batch_size=batch)
+                none, plain, centered = (estimate(q, **options)
+                                         for q in (None, cast(False), cast(True)))
+                margin = capabilities._MARGIN
+                self.assertAlmostEqual(plain - none, margin * chunk * d * 2, delta=2)
+                self.assertAlmostEqual(centered - none, margin * chunk * d * 6, delta=2)
+        # Rows in the cast's dtype are codes: gathered and decoded, not encoded.
+        self.assertLess(estimate(cast(True), torch.bfloat16), estimate(cast(True), torch.float16))
+        # The plain cast is what Emeans does to FP32 rows by default.
+        self.assertEqual(estimate(cast(False)),
+                         memory_estimate(Emeans(d, k), n, torch.float32, "cuda", include_input=False))
+        with self.assertRaisesRegex(RuntimeError, "FP32, FP16 or BF16"):
+            estimate(cast(True), torch.int8)
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_cast_bound_holds_against_measured_peak(self):
+        for n, d, k in ((20_000, 32, 64), (200_000, 64, 1024), (100_000, 768, 512)):
+            for dtype in FLOATING:
+                for center in (False, True):
+                    for spherical in (False, True):
+                        for backend in ("triton", "native"):
+                            with self.subTest(n=n, d=d, dtype=dtype, center=center,
+                                              spherical=spherical, backend=backend):
+                                options = dict(nepochs=2, spherical=spherical,
+                                               assignment_backend=backend)
+                                quantizer = CastQuantizer(d, torch.bfloat16, center=center)
+                                estimate = memory_estimate(
+                                    QuantizedEmeans(d, k, quantizer=quantizer, **options),
+                                    n, dtype, "cuda")
+                                torch.cuda.synchronize()
+                                torch.cuda.empty_cache()
+                                base = torch.cuda.memory_allocated()
+                                x = torch.randn(n, d, device="cuda", dtype=dtype)
+                                quantizer.train(x[:10_000].float())
+                                torch.cuda.reset_peak_memory_stats()
+                                with warnings.catch_warnings():
+                                    warnings.simplefilter("ignore")
+                                    QuantizedEmeans(d, k, quantizer=quantizer, **options).train(x)
+                                torch.cuda.synchronize()
+                                peak = torch.cuda.max_memory_allocated() - base
+                                del x
+                                self.assertGreaterEqual(estimate, peak)
 
     @unittest.skipUnless(GPU, "GPU required")
     def test_input_term(self):
@@ -174,6 +247,7 @@ class MemoryEstimateTest(unittest.TestCase):
         cases = [(Emeans, torch.float32), (Emeans, torch.bfloat16), (Emeans, torch.float16),
                  (QuantizedEmeans, torch.float32)]
         for n, d, k in ((20_000, 32, 64), (200_000, 64, 1024), (100_000, 64, 8192),
+                        (400_000, 64, 32_768),  # the closing pass's partial sums dominate
                         (100_000, 768, 512)):
             for cls, dtype in cases:
                 for backend in ("triton", "native"):

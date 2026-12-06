@@ -292,11 +292,13 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < torch.cuda.mem_get_info(
   has no GPU (a CPU-only build, or a GPU build with none visible), a GPU device gives `None` with
   torch's reason ("Torch not compiled with CUDA enabled", "No CUDA GPUs are available"), and
   `memory_estimate` raises a `RuntimeError`.
-- `memory_estimate` covers `Emeans` and `QuantizedEmeans(quantizer=None)` on one GPU, includes the
-  data itself (`include_input=False` leaves it out) and BLAS workspaces measured on ROCm, and adds
-  a 25% margin. On an RX 9060 XT it was 1.07× to 1.33× the measured peak (20,000 × 32 to
-  1M × 128 vectors, 64 to 16,384 centroids). Quantizers and `max_points_per_centroid` are not
-  covered.
+- `memory_estimate` covers `Emeans` and `QuantizedEmeans` without a quantizer or with a
+  `CastQuantizer` (centered or not) on one GPU. The cast does not have to be trained yet, so you can
+  ask before the data is on the GPU; fitting it is not counted. The estimate includes the data itself
+  (`include_input=False` leaves it out) and BLAS workspaces measured on ROCm, and adds a 25% margin.
+  On an RX 9060 XT it was 1.05× to 1.63× the measured peak in 224 runs (20,000 × 32 to
+  1M × 1024 and 2M × 384 vectors, 64 to 65,536 centroids, Triton and native), loosest on small runs.
+  FP8, INT8 and custom quantizers raise a `ValueError`; `max_points_per_centroid` is not covered.
 
 
 ### Data too big for memory

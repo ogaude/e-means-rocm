@@ -6,9 +6,10 @@
   installed software as training, without running a kernel. ``explain=True`` also
   gives the reason for a refusal.
 * ``memory_estimate(model, n, dtype, device)`` returns an upper bound, in bytes, on
-  the GPU memory an untrained ``Emeans`` or ``QuantizedEmeans(quantizer=None)``
-  needs to ``train`` on ``n`` rows, so a caller can choose between ``train`` and the
-  streaming loop (``begin``/``accumulate``/``update``/``finalize``) up front.
+  the GPU memory an untrained ``Emeans`` or ``QuantizedEmeans`` (without a quantizer,
+  or with a ``CastQuantizer``) needs to ``train`` on ``n`` rows, so a caller can choose
+  between ``train`` and the streaming loop (``begin``/``accumulate``/``update``/
+  ``finalize``) up front.
 
 Both answer without PyTorch installed: ``supported`` refuses with the reason "torch
 is not installed", and ``memory_estimate`` returns 0 for the CPU and raises for a
@@ -188,6 +189,7 @@ def supported(device, dtype, *, spherical=False, backend="auto", d=None, k=None,
 _BLAS_WORKSPACE = 32 * 2**20
 _ADDMM_WORKSPACE = 96 * 2**20
 _MARGIN = 1.25
+_CLOSING_PIECE = 2048  # triton_assignment._CLOSING_PIECE, readable without Triton
 
 
 def _element_size(dtype):
@@ -197,20 +199,26 @@ def _element_size(dtype):
 def memory_estimate(model, n, dtype, device, *, include_input=True):
     """Upper bound in bytes on the GPU memory ``model.train(x)`` needs.
 
-    ``model`` is an untrained ``Emeans`` or ``QuantizedEmeans(quantizer=None)``;
-    its own settings (``k``, ``d``, ``nepochs``, ``batch_size``, ``batch_law``,
-    chunk sizes, ``capture_assignments``, ``assignment_backend``) are used. ``x``
-    would have ``n`` rows of ``dtype`` on ``device``. With ``include_input=False``
-    the n x d input itself is left out, for data already on the GPU.
+    ``model`` is an untrained ``Emeans``, or a ``QuantizedEmeans`` with
+    ``quantizer=None`` or a ``CastQuantizer``, centered or not. The cast need not be
+    trained yet: only its dtype and ``center`` count. The model's own settings
+    (``k``, ``d``, ``nepochs``, ``batch_size``, ``batch_law``, chunk sizes,
+    ``capture_assignments``, ``assignment_backend``) are used. ``x`` would have ``n``
+    rows of ``dtype`` on ``device``; rows that already have the cast's dtype are taken
+    as codes, as in training. With ``include_input=False`` the n x d input itself is
+    left out, for data already on the GPU.
 
     The bound adds the input, per-row buffers (shuffle order, captured labels),
     centroid state, one statistical batch's gathered and converted rows and
-    statistics workspace, the native distance tile, and BLAS workspaces measured
-    on ROCm, then a 25% margin on everything but the input. Training with a quantizer (FP8, INT8, centered
-    casts), ``max_points_per_centroid`` (which copies the subset) and several GPUs
-    are not covered. Returns 0 for a CPU device, also without PyTorch installed.
-    Raises a RuntimeError like training if the representation is not supported
-    there, including "not supported: torch is not installed" for a GPU device.
+    statistics workspace, the native distance tiles (or the closing pass's partial
+    sums, when larger: many centroids, small batches), and BLAS workspaces measured
+    on ROCm, then a 25% margin on everything but the input. A centered cast adds the
+    FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
+    (``CastQuantizer.train``) happens before ``train`` and is not counted. FP8, INT8 and
+    custom quantizers (a ValueError), ``max_points_per_centroid`` (which copies the
+    subset) and several GPUs are not covered. Returns 0 for a CPU device, also without
+    PyTorch installed. Raises a RuntimeError like training if the representation is not
+    supported there, including "not supported: torch is not installed" for a GPU device.
     ``dtype`` and ``device`` may be given as strings, as for ``supported``.
     """
     if _device_type(device) != "cuda":
@@ -218,6 +226,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     if torch is None:
         raise RuntimeError("not supported: %s; GPU training needs PyTorch" % _NO_TORCH)
     from .base import _resolve_batch_law, _resolve_recipe
+    from .e_means_torch import _HANDOVER_CHUNK
 
     device = torch.device(device)
     named = _as_dtype(dtype)
@@ -225,13 +234,25 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     n, d, k = int(n), int(model.d), int(model.k)
     if n < 1:
         raise ValueError("n must be >= 1")
-    if getattr(model, "quantizer", None) is not None:
-        raise ValueError("memory_estimate covers models without a quantizer")
+    cast = getattr(model, "quantizer", None)
+    if cast is not None:
+        from .quantizer import CastQuantizer
+
+        if type(cast) is not CastQuantizer:  # A subclass may encode or decode differently.
+            raise ValueError("memory_estimate covers models without a quantizer or with a "
+                             "CastQuantizer, not %s" % type(cast).__name__)
+        if cast.d != d:
+            raise ValueError("the quantizer has d=%d, the model d=%d" % (cast.d, d))
     if not torch.cuda.is_available():
         raise RuntimeError("not supported: torch sees no GPU (a CPU-only build, or none visible)")
     compute = dtype
     automatic = getattr(model, "_automatic", True)
-    if dtype is torch.float32 and automatic:
+    if cast is not None:
+        if dtype not in _torch_dtypes()[0]:
+            raise RuntimeError("training with a CastQuantizer takes FP32, FP16 or BF16 rows, "
+                               "not %s" % (dtype,))
+        compute = cast.dtype
+    elif dtype is torch.float32 and automatic:
         from .e_means_torch import _default_cast_supported
 
         if _default_cast_supported(device, model.assignment_backend):
@@ -241,6 +262,10 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     if backend is None:
         raise RuntimeError("training does not support %s rows with assignment_backend=%r "
                            "on this device: %s" % (compute, model.assignment_backend, reason))
+    centered = cast is not None and cast.center
+    if centered and model.spherical and backend == "cute":
+        raise RuntimeError("training does not support a spherical centered CastQuantizer with "
+                           "CuTe; use assignment_backend='triton' or 'native'")
     law, _ = _resolve_batch_law(model.batch_law, d)
     batch, _ = _resolve_recipe(n, k, model.nepochs, law, model.batch_size, model.alpha0)
     if model.assignment_chunk_size is not None:
@@ -256,12 +281,24 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         total += 8 * n
     total += 8 * k * (d + 1) * 4                      # centroids, stats, sums, readouts
     total += rows * (d + 1) * 4                       # statistics workspace
-    total += rows * d * stored                        # gathered batch rows
-    if compute is not dtype:
-        total += rows * d * computed                  # converted batch rows
-    total += rows * 32                                # distances, labels, norms
-    total += _BLAS_WORKSPACE
+    width = stored + (computed if compute is not dtype else 0)  # gathered and converted rows
+    if centered:
+        width += 4                                    # x - shift, then the decoded rows
+        if dtype is not torch.float32 and compute is not dtype:
+            width += 4 - computed                     # both FP32 operands of x - shift
+    batch_rows = rows * (d * width + 32)              # and distances, labels, norms
     if backend == "native":
-        total += rows * min(k, model.centroid_chunk_size) * 4
+        # A block's distance tile is still held while the next block's is computed.
+        batch_rows += rows * min(k, 2 * model.centroid_chunk_size) * 4
         total += _ADDMM_WORKSPACE
+    closing = 0
+    if model.capture_assignments and model.closing_handover and model.unused_threshold is None:
+        # _close_split_centroids, after the batches' rows are freed: a centered cast stages its
+        # rows, and closing_sums holds two FP64 partial sums per piece, at least 2 k pieces.
+        part = min(n, _HANDOVER_CHUNK)
+        if centered:
+            part = min(part, max(1, (32 << 20) // (12 * d)))
+            closing += part * d * width
+        closing += 2 * 8 * d * (part // _CLOSING_PIECE + 2 * k + 1)
+    total += max(batch_rows, closing) + _BLAS_WORKSPACE
     return int(total * _MARGIN) + (n * d * stored if include_input else 0)
