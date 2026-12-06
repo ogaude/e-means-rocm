@@ -207,6 +207,39 @@ class MemoryEstimateTest(unittest.TestCase):
             estimate(cast(True), torch.int8)
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_bound_holds_outside_the_fused_revival_kernel(self):
+        # PyTorch revival statistics (native, d > 4,096, byte rows) and FP8 rows: large rows x d or
+        # k x d, so that these terms exceed the BLAS workspace a warm process no longer allocates.
+        for n, d, k, dtype, backend, batch, capture in (
+                (200_000, 1024, 1000, torch.float32, "native", 65_536, True),
+                (100_000, 1024, 32_768, torch.float32, "native", 4096, False),
+                (40_000, 6144, 500, torch.float32, "triton", 16_384, True),
+                (200_000, 1024, 1000, torch.int8, "auto", 65_536, True),
+                (200_000, 1024, 1000, FP8, "auto", 65_536, True)):
+            with self.subTest(n=n, d=d, k=k, dtype=dtype, backend=backend):
+                def model():
+                    return QuantizedEmeans(d, k, quantizer=None, nepochs=2, batch_size=batch,
+                                           assignment_backend=backend, capture_assignments=capture)
+
+                estimate = memory_estimate(model(), n, dtype, "cuda")
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                base = torch.cuda.memory_allocated()
+                x = torch.empty(n, d, device="cuda", dtype=dtype)
+                for begin in range(0, n, 20_000):
+                    rows = torch.randn(len(x[begin:begin + 20_000]), d, device="cuda")
+                    x[begin:begin + 20_000] = rows * 30 if dtype is torch.int8 else rows
+                del rows
+                torch.cuda.reset_peak_memory_stats()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model().train(x)
+                torch.cuda.synchronize()
+                peak = torch.cuda.max_memory_allocated() - base
+                del x
+                self.assertGreaterEqual(estimate, peak)
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_cast_bound_holds_against_measured_peak(self):
         for n, d, k in ((20_000, 32, 64), (200_000, 64, 1024), (100_000, 768, 512)):
             for dtype in FLOATING:

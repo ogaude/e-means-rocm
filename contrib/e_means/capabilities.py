@@ -209,10 +209,11 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     left out, for data already on the GPU.
 
     The bound adds the input, per-row buffers (shuffle order, captured labels),
-    centroid state, one statistical batch's gathered and converted rows and
-    statistics workspace, the native distance tiles (or the closing pass's partial
-    sums, when larger: many centroids, small batches), and BLAS workspaces measured
-    on ROCm, then a 25% margin on everything but the input. A centered cast adds the
+    centroid state, the statistics workspace, and the largest of three phases that do
+    not overlap: one assignment chunk of a batch (gathered and converted rows, native
+    distance tiles, revival temporaries), the centroid update, and the closing pass's
+    partial sums (many centroids, small batches). It adds BLAS workspaces measured on
+    ROCm, then a 25% margin on everything but the input. A centered cast adds the
     FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
     (``CastQuantizer.train``) happens before ``train`` and is not counted. FP8, INT8 and
     custom quantizers (a ValueError), ``max_points_per_centroid`` (which copies the
@@ -225,7 +226,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         return 0
     if torch is None:
         raise RuntimeError("not supported: %s; GPU training needs PyTorch" % _NO_TORCH)
-    from .base import _resolve_batch_law, _resolve_recipe
+    from .base import _FLOAT32_COUNT_LIMIT, _resolve_batch_law, _resolve_recipe
     from .e_means_torch import _HANDOVER_CHUNK
 
     device = torch.device(device)
@@ -286,11 +287,25 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         width += 4                                    # x - shift, then the decoded rows
         if dtype is not torch.float32 and compute is not dtype:
             width += 4 - computed                     # both FP32 operands of x - shift
+    if dtype is _torch_dtypes()[2]:
+        width += 4                                    # FP32 copy for the batch sums
     batch_rows = rows * (d * width + 32)              # and distances, labels, norms
     if backend == "native":
         # A block's distance tile is still held while the next block's is computed.
         batch_rows += rows * min(k, 2 * model.centroid_chunk_size) * 4
         total += _ADDMM_WORKSPACE
+    update = 0
+    if backend == "native" or d > 4096 or dtype in _torch_dtypes()[1]:
+        # Revival statistics in PyTorch, not in the fused Triton kernel: three FP32 temporaries
+        # beside the rows (_accumulate_removal_rows), then an FP64 axis, its FP64 quotient and the
+        # FP32 copy (_apply_statistics).
+        held = (computed + 4 if centered else computed) + 12
+        batch_rows = max(batch_rows, rows * (d * held + 32))
+        update = 20 * k * d
+    if dtype in _torch_dtypes()[1]:
+        total += 12 * k * (d + 1)                     # INT64 sums, and the INT32 batch sums
+    if batch > _FLOAT32_COUNT_LIMIT:
+        total += 8 * (k + rows) * (d + 1)             # FP64 batch sums and their operand
     closing = 0
     if model.capture_assignments and model.closing_handover and model.unused_threshold is None:
         # _close_split_centroids, after the batches' rows are freed: a centered cast stages its
@@ -300,5 +315,5 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
             part = min(part, max(1, (32 << 20) // (12 * d)))
             closing += part * d * width
         closing += 2 * 8 * d * (part // _CLOSING_PIECE + 2 * k + 1)
-    total += max(batch_rows, closing) + _BLAS_WORKSPACE
+    total += max(batch_rows, update, closing) + _BLAS_WORKSPACE
     return int(total * _MARGIN) + (n * d * stored if include_input else 0)
