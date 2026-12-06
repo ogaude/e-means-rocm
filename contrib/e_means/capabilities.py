@@ -203,21 +203,27 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     ``quantizer=None`` or a ``CastQuantizer``, centered or not. The cast need not be
     trained yet: only its dtype and ``center`` count. The model's own settings
     (``k``, ``d``, ``nepochs``, ``batch_size``, ``batch_law``, chunk sizes,
-    ``capture_assignments``, ``assignment_backend``) are used. ``x`` would have ``n``
+    ``capture_assignments``, ``closing_handover``, ``unused_threshold``,
+    ``max_points_per_centroid``, ``check_finite``, ``assignment_backend``) are used. ``x`` would have ``n``
     rows of ``dtype`` on ``device``; rows that already have the cast's dtype are taken
     as codes, as in training. With ``include_input=False`` the n x d input itself is
     left out, for data already on the GPU.
 
     The bound adds the input, per-row buffers (shuffle order, captured labels),
-    centroid state, the statistics workspace, and the largest of three phases that do
-    not overlap: one assignment chunk of a batch (gathered and converted rows, native
-    distance tiles, revival temporaries), the centroid update or revival split, and the closing pass's
-    partial sums (many centroids, small batches). It adds BLAS workspaces measured on
+    centroid state, the statistics workspace, and the largest of four phases that do
+    not overlap: the shuffle of an epoch, one assignment chunk of a batch (gathered and converted rows, native
+    distance tiles, revival temporaries), the centroid update or revival split, and the closing
+    pass's partial sums. With captured labels it adds the records of the revival checks, which
+    grow with the centroids and the number of batches. It adds BLAS workspaces measured on
     ROCm, then a 25% margin on everything but the input. A centered cast adds the
     FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
     (``CastQuantizer.train``) happens before ``train`` and is not counted. FP8, INT8 and
-    custom quantizers (a ValueError), ``max_points_per_centroid`` (which copies the
-    subset) and several GPUs are not covered. Returns 0 for a CPU device, also without
+    custom quantizers (a ValueError) and several GPUs are not covered.
+
+    The bound is on allocated bytes (``torch.cuda.max_memory_allocated``). PyTorch's
+    allocator reserves more than that, so leave free memory above it. Graph replay (the
+    default on NVIDIA, opt-in on ROCm) keeps its own memory pool and CuTe its row
+    workspaces; neither is counted. Returns 0 for a CPU device, also without
     PyTorch installed. Raises a RuntimeError like training if the representation is not
     supported there, including "not supported: torch is not installed" for a GPU device.
     ``dtype`` and ``device`` may be given as strings, as for ``supported``.
@@ -226,7 +232,8 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         return 0
     if torch is None:
         raise RuntimeError("not supported: %s; GPU training needs PyTorch" % _NO_TORCH)
-    from .base import _FLOAT32_COUNT_LIMIT, _resolve_batch_law, _resolve_recipe
+    from .base import (_CHECK_UNUSED_EVERY, _FLOAT32_COUNT_LIMIT, _epoch_rows, _resolve_batch_law,
+                       _resolve_recipe)
     from .e_means_torch import _HANDOVER_CHUNK
 
     device = torch.device(device)
@@ -235,6 +242,9 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     n, d, k = int(n), int(model.d), int(model.k)
     if n < 1:
         raise ValueError("n must be >= 1")
+    given = n
+    if model.max_points_per_centroid is not None:
+        n = min(n, model.max_points_per_centroid * k)  # train copies that many rows
     cast = getattr(model, "quantizer", None)
     if cast is not None:
         from .quantizer import CastQuantizer
@@ -246,6 +256,9 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
             raise ValueError("the quantizer has d=%d, the model d=%d" % (cast.d, d))
     if not torch.cuda.is_available():
         raise RuntimeError("not supported: torch sees no GPU (a CPU-only build, or none visible)")
+    if dtype in _torch_dtypes()[1] and not getattr(model, "_accepts_byte_codes", True):
+        raise RuntimeError("%s does not train on %s rows on a GPU; use QuantizedEmeans"
+                           % (type(model).__name__, dtype))
     compute = dtype
     automatic = getattr(model, "_automatic", True)
     if cast is not None:
@@ -277,9 +290,11 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     rows = min(batch, chunk)
     stored, computed = _element_size(dtype), _element_size(compute)
 
-    total = 4 * 8 * n                                # shuffle order and randperm scratch
+    total = 4 * 8 * n                                # shuffle order, per-row scratch
     if model.capture_assignments:
         total += 8 * n
+    if n < given:
+        total += n * (d * stored + 8) + (8 * given if model.capture_assignments else 0)
     total += 8 * k * (d + 1) * 4                      # centroids, stats, sums, readouts
     total += rows * (d + 1) * 4                       # statistics workspace
     width = stored + (computed if compute is not dtype else 0)  # gathered and converted rows
@@ -287,6 +302,11 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         width += 4                                    # x - shift, then the decoded rows
         if dtype is not torch.float32 and compute is not dtype:
             width += 4 - computed                     # both FP32 operands of x - shift
+    if cast is not None and model.unused_threshold == 0:
+        # No revival statistics: the rows are decoded to FP32 for the batch sums, and a chunk's
+        # decoded rows are still held while the next chunk is prepared and decoded.
+        held = 4 if batch > chunk else 0
+        width = max(width + held, computed + 4 + held)
     if dtype is _torch_dtypes()[2]:
         width += 4                                    # FP32 copy for the batch sums
     batch_rows = rows * (d * width + 32)              # and distances, labels, norms
@@ -308,7 +328,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         total += 12 * k * (d + 1)                     # INT64 sums, and the INT32 batch sums
     if batch > _FLOAT32_COUNT_LIMIT:
         total += 8 * (k + rows) * (d + 1)             # FP64 batch sums and their operand
-    closing = 0
+    closing = records = 0
     if model.capture_assignments and model.closing_handover and model.unused_threshold is None:
         # _close_split_centroids, after the batches' rows are freed: a centered cast stages its
         # rows, and closing_sums holds two FP64 partial sums per piece, at least 2 k pieces.
@@ -317,5 +337,23 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
             part = min(part, max(1, (32 << 20) // (12 * d)))
             closing += part * d * width
         closing += 2 * 8 * d * (part // _CLOSING_PIECE + 2 * k + 1)
-    total += max(batch_rows, update, closing) + _BLAS_WORKSPACE
-    return int(total * _MARGIN) + (n * d * stored if include_input else 0)
+        # Every revival check keeps its (moved, donor) pairs: those of the earlier epochs until the
+        # last one starts, its own until the closing pass, which stacks, joins and sorts them (88
+        # bytes a pair). The device selector keeps k pairs a check; others at most k / 2, and so do
+        # the closing copies unless the split runs on the device too (not with a centered cast).
+        steps = [-(-part // batch) for part in _epoch_rows(n, model.nepochs)]
+        before = sum(steps[:-1]) // _CHECK_UNUSED_EVERY
+        last = sum(steps) // _CHECK_UNUSED_EVERY - before
+        selected = backend != "native" and d <= 8192 and compute in (torch.float32, torch.bfloat16)
+        pair = 16 * k if selected else 8 * k
+        records = pair * max(before, last)
+        closing += last * (pair + (88 * k if selected and not centered else 44 * k))
+    # torch.randperm peaks at 49 bytes a row (ROCm 10.1), beside the previous epoch's order and the
+    # second-nearest labels: 61, of which 32 are counted above.
+    shuffle = 29 * n
+    total += max(max(batch_rows, update, shuffle) + records, closing) + _BLAS_WORKSPACE
+    if model.check_finite and dtype not in _torch_dtypes()[1]:
+        # _require_finite, before training: |x| and three masks of one block, FP8 also as FP16.
+        block = min(given, max(1, 2**24 // d)) * d
+        total = max(total, block * (7 if stored == 1 else stored + 3))
+    return int(total * _MARGIN) + (given * d * stored if include_input else 0)

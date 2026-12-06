@@ -18,7 +18,7 @@ from faiss.contrib.e_means.quantizer import CastQuantizer
 from faiss.contrib.e_means.quantizer_fp8 import Fp8Quantizer
 from faiss.contrib.e_means.quantizer_int8 import Int8Quantizer
 from torch_test_e_means_backend_selection import amd, nvidia
-from e_means_gpu_conditions import triton_gpu
+from e_means_gpu_conditions import fp8_gpu, int8_gpu, triton_gpu
 
 FP8 = torch.float8_e4m3fn
 FLOATING = (torch.float32, torch.float16, torch.bfloat16)
@@ -216,6 +216,8 @@ class MemoryEstimateTest(unittest.TestCase):
                 (40_000, 6144, 500, torch.float32, "triton", 16_384, True),
                 (200_000, 1024, 1000, torch.int8, "auto", 65_536, True),
                 (200_000, 1024, 1000, FP8, "auto", 65_536, True)):
+            if (dtype is torch.int8 and not int8_gpu()) or (dtype is FP8 and not fp8_gpu()):
+                continue
             with self.subTest(n=n, d=d, k=k, dtype=dtype, backend=backend):
                 def model():
                     return QuantizedEmeans(d, k, quantizer=None, nepochs=2, batch_size=batch,
@@ -238,6 +240,54 @@ class MemoryEstimateTest(unittest.TestCase):
                 peak = torch.cuda.max_memory_allocated() - base
                 del x
                 self.assertGreaterEqual(estimate, peak)
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_bound_holds_for_settings_that_add_memory(self):
+        def cast(d, center=False):
+            return lambda: CastQuantizer(d, torch.bfloat16, center=center)
+
+        small = dict(batch_size=1024, nepochs=2)
+        for n, d, k, dtype, quantizer, options in (
+                # Records of the revival checks, in the closing pass and from earlier epochs.
+                (300_000, 16, 65_536, torch.float32, lambda: None, small),
+                (300_000, 16, 65_536, torch.float32, cast(16, True), small),
+                (300_000, 8, 65_536, torch.float32, lambda: None, dict(batch_size=1024, nepochs=6)),
+                # Without revival a cast's rows are decoded, two chunks at once.
+                (400_000, 1024, 100, torch.bfloat16, cast(1024),
+                 dict(batch_size=262_144, nepochs=1, unused_threshold=0)),
+                # The shuffle, the finite scan and the subset's copy.
+                (8_000_000, 8, 64, torch.bfloat16, lambda: None, dict(nepochs=2)),
+                (300_000, 64, 1024, torch.float32, lambda: None, dict(nepochs=1, check_finite=True)),
+                (1_000_000, 64, 1000, torch.float32, lambda: None,
+                 dict(nepochs=1, max_points_per_centroid=900))):
+            with self.subTest(n=n, d=d, k=k, dtype=dtype, **options):
+                def model(quantizer):
+                    return QuantizedEmeans(d, k, quantizer=quantizer, assignment_backend="triton",
+                                           **options)
+
+                estimate = memory_estimate(model(quantizer()), n, dtype, "cuda")
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                base = torch.cuda.memory_allocated()
+                x = torch.randn(n, d, device="cuda", dtype=dtype)
+                fitted = quantizer()
+                if fitted is not None and fitted.center:
+                    fitted.train(x[:10_000].float())
+                torch.cuda.reset_peak_memory_stats()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model(fitted).train(x)
+                torch.cuda.synchronize()
+                peak = torch.cuda.max_memory_allocated() - base
+                del x
+                self.assertGreaterEqual(estimate, peak)
+
+    @unittest.skipUnless(triton_gpu() and int8_gpu(), "INT8 Triton GPU required")
+    def test_byte_rows_are_refused_where_training_refuses_them(self):
+        with self.assertRaisesRegex(RuntimeError, "QuantizedEmeans"):
+            memory_estimate(Emeans(64, 16), 1000, torch.int8, "cuda")
+        self.assertGreater(memory_estimate(QuantizedEmeans(64, 16, quantizer=None), 1000,
+                                           torch.int8, "cuda"), 0)
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_bound_holds_when_half_the_centroids_move_at_once(self):

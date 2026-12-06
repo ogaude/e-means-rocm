@@ -28,7 +28,8 @@ class CastQuantizer:
     bound to the previous fit; do it before a new run, never during a run or
     while a graph/reader uses it. Calls share parameters and require ordering.
     Values must be finite and fit the target after centering. Fit/conversion
-    do not validate values; validate explicitly. Centering is L2-only.
+    do not validate values; validate explicitly. Spherical models take a
+    centered cast with the Triton and native backends, not with CuTe.
     """
 
     def __init__(self, d, dtype, *, center=False):
