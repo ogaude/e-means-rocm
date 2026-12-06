@@ -295,10 +295,11 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         batch_rows += rows * min(k, 2 * model.centroid_chunk_size) * 4
         total += _ADDMM_WORKSPACE
     update = 0
-    if backend == "native" or d > 4096 or dtype in _torch_dtypes()[1]:
+    if (backend == "native" or d > 4096 or dtype in _torch_dtypes()[1]
+            or batch > _FLOAT32_COUNT_LIMIT):
         # Revival statistics in PyTorch, not in the fused Triton kernel: three FP32 temporaries
         # beside the rows (_accumulate_removal_rows), then an FP64 axis, its FP64 quotient and the
-        # FP32 copy (_apply_statistics).
+        # FP32 copy (_apply_statistics; Triton fuses that update up to d = 8,192, not counted apart).
         held = (computed + 4 if centered else computed) + 12
         batch_rows = max(batch_rows, rows * (d * held + 32))
         update = 20 * k * d
