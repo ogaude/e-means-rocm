@@ -40,6 +40,7 @@ from .balanced_recipe import (
     _check_balanced_batch, _check_balanced_epoch,
     cosine_scale, cap_rows, resolve_balanced_recipe, split_epochs,
 )
+from .device_profile import graph_replay_supported
 from .e_means_torch import Emeans, _torch_generator
 
 
@@ -1178,8 +1179,10 @@ class EmeansBalanced(Emeans):
         kind = (training, revive, json.dumps(self._cap_plan, sort_keys=True))
         first_polish = step == self.recipe["train_steps"]
         exact = -1 in self._cap_plan["bucket"]
-        if (not self.cuda_graphs or exact or step == 0 or first_polish or kind not in graphs):
-            if self.cuda_graphs and step > 0 and not first_polish and not exact:
+        # ROCm: capture and replay are opt-in (device_profile.graph_replay_supported).
+        use_graphs = self.cuda_graphs and graph_replay_supported(state["rows"].device)
+        if (not use_graphs or exact or step == 0 or first_polish or kind not in graphs):
+            if use_graphs and step > 0 and not first_polish and not exact:
                 graphs[kind] = None
             codes = _launch(self, source, batches, training, revive, state)
         else:

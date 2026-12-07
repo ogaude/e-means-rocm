@@ -7,12 +7,10 @@ import importlib.util
 import unittest
 import torch
 from faiss.contrib.e_means import EmeansBalanced
+from e_means_gpu_conditions import triton_gpu
 
-NVIDIA_SM80 = (
-    torch.cuda.is_available()
-    and torch.version.hip is None
-    and torch.cuda.get_device_capability() >= (8, 0)
-)
+# NVIDIA SM80+ or an AMD target family (e_means_gpu_conditions).
+REDUCED_GPU = triton_gpu()
 
 
 def _blobs(n, d, k, seed, device="cpu"):
@@ -53,7 +51,7 @@ class TestBalancedCPU(unittest.TestCase):
     "CUDA and Triton required",
 )
 class TestBalancedGPU(unittest.TestCase):
-    @unittest.skipUnless(NVIDIA_SM80, "auto FP16/BF16 assignment requires NVIDIA SM80+")
+    @unittest.skipUnless(REDUCED_GPU, "auto FP16/BF16 assignment requires NVIDIA SM80+ or an AMD target family")
     def test_public_eager_and_replay_fits(self):
         rows = _blobs(60000, 32, 64, 7, "cuda")
         initial = rows[:512].float().clone()
@@ -90,7 +88,7 @@ class TestBalancedGPU(unittest.TestCase):
                 torch.as_tensor(a[3]), torch.as_tensor(b[3]), rtol=1e-2, atol=1e-2
             )
 
-    @unittest.skipUnless(NVIDIA_SM80, "auto FP16/BF16 assignment requires NVIDIA SM80+")
+    @unittest.skipUnless(REDUCED_GPU, "auto FP16/BF16 assignment requires NVIDIA SM80+ or an AMD target family")
     def test_wide_public_bias_with_polish(self):
         half = 2**24
         rows = torch.empty((2 * half, 1), device="cuda", dtype=torch.bfloat16)

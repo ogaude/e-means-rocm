@@ -134,7 +134,7 @@ def _masked_search(rows, positions, count, centroids, norms, full, packed, max_r
             packed, k, d, n_slices,
             BLOCK_M=block_m, BLOCK_K=block_k, BLOCK_D=block_d, SLICE_TILES=slice_tiles,
             ONE_D_TILE=one_tile, HAS_FULL=full is not None, FULL_FROM_COUNTS=held is not None,
-            EXCLUDE=exclude is not None, num_warps=warps, num_stages=2)
+            EXCLUDE=exclude is not None, num_warps=warps, num_stages=2, enable_fp_fusion=True)
 
 
 # --------------------------------------------------------------------------
@@ -198,7 +198,7 @@ def _launch_rows(x, index, out, norms, n, d, gather):
     with torch.cuda.device(x.device):
         _gather_rows_kernel[(triton.cdiv(n, 32),)](
             x, x.stride(0), index, out, norms, n, d, BLOCK_M=32, BLOCK_D=block_d,
-            GATHER=gather, num_warps=4)
+            GATHER=gather, num_warps=4, enable_fp_fusion=True)
 
 
 def gather_rows(x, index, out, norms):
@@ -529,18 +529,18 @@ class FusedCap:
         """Members of over-full clusters grouped by cluster; returns (starts, total) views."""
         n, grid, block = self.n, self.grid, self.BLOCK
         _group_kernel[grid](codes, self.arrived, counts, cap, self.seglen, self.local, n,
-                            ARRIVALS=arrivals, BLOCK=block)
+                            ARRIVALS=arrivals, BLOCK=block, enable_fp_fusion=True)
         torch.cumsum(self.seglen, 0, dtype=torch.int32, out=self.ends)
         torch.sub(self.ends, self.seglen, out=self.starts)
         _place_kernel[grid](codes, self.arrived, counts, cap, self.starts, self.local,
-                            self.members, n, ARRIVALS=arrivals, BLOCK=block)
+                            self.members, n, ARRIVALS=arrivals, BLOCK=block, enable_fp_fusion=True)
         return self.starts, self.ends[-1:]
 
     def _sorted(self, codes, values, counts, round_):
         """Stable radix sort of the batch by cluster then rank key; ``starts`` gets each
         cluster's first sorted position (from ``counts``, read before any update)."""
         _sorted_keys_kernel[self.grid](codes, self.arrived, values, self.keys, self.n,
-                                       ROUND=round_, BLOCK=self.BLOCK)
+                                       ROUND=round_, BLOCK=self.BLOCK, enable_fp_fusion=True)
         torch.cumsum(counts, 0, dtype=torch.int32, out=self.ends)
         torch.sub(self.ends, counts, out=self.starts)
         return torch.sort(self.keys, stable=True)
@@ -567,7 +567,7 @@ class FusedCap:
         lazy = second_l is None
         self.ints.zero_()
         _first_count_kernel[grid](codes, dist, second_d, row_norm, self.margin, self.score,
-                                  self.arrived, self.counts, n, BLOCK=block)
+                                  self.arrived, self.counts, n, BLOCK=block, enable_fp_fusion=True)
         self.own_held.copy_(self.counts.expand(2, -1))
         labels = codes if lazy else second_l
         if method == "sort":
@@ -577,19 +577,19 @@ class FusedCap:
                                        second_d, labels, self.arrived, self.own, self.held,
                                        self.positions, self.packed, self.counter,
                                        self.totals[0:1], self.stats, self.step_ptr, n,
-                                       BLOCK=block, LAZY=lazy)
+                                       BLOCK=block, LAZY=lazy, enable_fp_fusion=True)
         else:
             starts, total = self._group(codes, self.counts, cap, False)
             _first_rank_kernel[self.rank_grid](
                 self.members, total, codes, self.margin, starts, self.ends, cap, dist, second_d,
                 labels, self.arrived, self.own, self.held, self.positions, self.packed,
                 self.counter, self.totals[0:1], self.stats, self.step_ptr,
-                BLOCK_I=self.BLOCK_I, BLOCK_J=self.BLOCK_J, LAZY=lazy)
+                BLOCK_I=self.BLOCK_I, BLOCK_J=self.BLOCK_J, LAZY=lazy, enable_fp_fusion=True)
         if lazy:
             _masked_search(rows, self.positions, self.counter, mirror, norms, None, self.packed,
                            n, exclude=codes)
             _lazy_apply_kernel[grid](self.positions, self.counter, self.packed, codes, self.held,
-                                     n, BLOCK=block)
+                                     n, BLOCK=block, enable_fp_fusion=True)
 
     def round(self, codes, dist, row_norm, cap, rows, mirror, norms, index=0, method="pair",
               bucket=0, bucket_search=None):
@@ -609,18 +609,18 @@ class FusedCap:
             _sorted_round_kernel[grid](sorted_keys, order, self.starts, self.held, cap,
                                        self.flags, self.positions, self.packed, self.counter,
                                        self.stats, self.step_ptr, column, n, BLOCK=block,
-                                       FLAGS=flags)
+                                       FLAGS=flags, enable_fp_fusion=True)
         else:
             starts, total = self._group(codes, self.held, cap, True)
             _round_rank_kernel[self.rank_grid](
                 self.members, total, codes, self.score, starts, self.ends, self.own, self.held,
                 cap, self.flags, self.positions, self.packed, self.counter, self.stats,
                 self.step_ptr, column, BLOCK_I=self.BLOCK_I, BLOCK_J=self.BLOCK_J,
-                FLAGS=flags)
+                FLAGS=flags, enable_fp_fusion=True)
         if flags:
             torch.cumsum(self.flags, 0, dtype=torch.int32, out=self.slots)
             _compact_kernel[grid](self.flags, self.slots, self.positions, self.packed,
-                                  self.stats, self.step_ptr, column, n, BLOCK=block)
+                                  self.stats, self.step_ptr, column, n, BLOCK=block, enable_fp_fusion=True)
             count = self.slots[-1:]
         else:
             count = self.counter
@@ -637,7 +637,7 @@ class FusedCap:
                 _bucket_apply_kernel[(triton.cdiv(evicted, block),)](
                     positions, count, evicted, self.bucket_labels, self.bucket_dist, codes,
                     self.score, dist, row_norm, self.arrived, self.held, ADD_HELD=True,
-                    BLOCK=block)
+                    BLOCK=block, enable_fp_fusion=True)
             return
         if bucket > 0 and bucket_search is not None:
             bucket = min(bucket, n)
@@ -648,7 +648,7 @@ class FusedCap:
             _bucket_apply_kernel[(triton.cdiv(bucket, block),)](
                 positions, count, bucket, self.bucket_labels, self.bucket_dist, codes,
                 self.score, dist, row_norm, self.arrived, self.held, ADD_HELD=False,
-                BLOCK=block)
+                BLOCK=block, enable_fp_fusion=True)
             torch.clamp(count - bucket, min=0, out=self.rest)
             begin = bucket
             rest = self.rest
@@ -660,9 +660,9 @@ class FusedCap:
         # re-assigned rows count in their new clusters.
         _round_apply_kernel[(triton.cdiv(n - begin, block),)](
             positions, count, begin, self.packed, codes, self.score, dist, row_norm,
-            self.arrived, self.held, n, ADD_HELD=begin == 0, BLOCK=block)
+            self.arrived, self.held, n, ADD_HELD=begin == 0, BLOCK=block, enable_fp_fusion=True)
         if begin:
-            _held_add_kernel[grid](positions, count, codes, self.held, n, BLOCK=block)
+            _held_add_kernel[grid](positions, count, codes, self.held, n, BLOCK=block, enable_fp_fusion=True)
 
 
 # --------------------------------------------------------------------------
@@ -744,7 +744,7 @@ class FusedBias:
         _batch_distance_kernel[(triton.cdiv(self.n, self.BLOCK),)](
             dist, codes, bias, shift, self.batch_sum,
             self.batch_sum if epoch_sum is None else epoch_sum, self.counts, self.n,
-            COUNT=count, EPOCH=epoch_sum is not None, BLOCK=self.BLOCK)
+            COUNT=count, EPOCH=epoch_sum is not None, BLOCK=self.BLOCK, enable_fp_fusion=True)
         return self.batch_sum
 
     def band(self, counts, lam, mu, bias, distance, scale, u, first, rate):
@@ -753,5 +753,5 @@ class FusedBias:
             counts, counts.stride(0), lam, mu, bias, distance, self.distance_next,
             self.batch_sum, 1.0 / self.logical_n, scale, float(u),
             float(self.logical_n) / self.k, float(rate), self.lower_factor, self.upper_factor,
-            self.k, self.logical_n, FIRST=first, WIDE=self.wide, BLOCK=self.BLOCK)
+            self.k, self.logical_n, FIRST=first, WIDE=self.wide, BLOCK=self.BLOCK, enable_fp_fusion=True)
         distance.copy_(self.distance_next)
