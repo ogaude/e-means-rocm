@@ -631,13 +631,13 @@ not on CuTe: on H100/H200, where CuTe is the automatic choice, pass `assignment_
 
 **Low dimension.** In very low dimensions (2 or 3), 16-bit formats are more likely to hurt the result, so FP32 is the safer choice: on a GPU, use `QuantizedEmeans(d, k, quantizer=None)` to keep FP32.
 
-**Low-contrast data.** When the vectors sit in a tight cone (unit vectors whose typical cosine
-similarity is around 0.95, common with some text embeddings), the nearest centroids differ by less
-than BF16's rounding. The default BF16 conversion of FP32 input then mislabels rows and trains worse
+**Low-contrast data.** When the vectors sit in a tight cone (unit vectors that all point in nearly the
+same direction; the synthetic test below has an average pairwise cosine of 0.957), the nearest centroids
+can differ by less than BF16's rounding. The default BF16 conversion of FP32 input then mislabels rows and trains worse
 centroids. On an RX 9060 XT (d = 384, k = n / 50, average pairwise cosine 0.957), about 18% of rows
 got a different label than an FP32 assignment to the same centroids, and the recall of near-duplicate pairs (within the 16 nearest
 centroids) fell from 0.78 to 0.74 at 100k rows. Native FP32 matched the CPU result. For such data, or
-for anything sensitive to borderline pairs, such as deduplication, train with a centered cast
+when the labels disagree with an FP32 assignment (see the end of this section), train with a centered cast
 (0.2.10 and later), which keeps 16-bit operands:
 
 ```python
@@ -650,6 +650,28 @@ In the same test it agreed with an FP32 assignment to its centroids on 99.8% of 
 recall at 100k rows was 0.786, against 0.783 for FP32 and 0.786 for the CPU. It trained 1.16x to 1.29x slower than the default BF16 conversion and
 3.2x to 6.2x faster than native FP32, `QuantizedEmeans(d, k, quantizer=None)`, which also works
 (RX 9060 XT, 200k and 1M vectors, d = 384, 3 epochs).
+
+That test is synthetic. On real English and Chinese text the default BF16 conversion showed no such loss of
+recall. We embedded 200,000 Simple English Wikipedia articles (the first 1,000 characters of each) and
+200,000 Chinese Wikipedia articles (the first 300 characters), and compared deduplication through the
+clusters (own cluster and the 16 nearest) with exact deduplication at cosine 0.95. At 200k rows, median of
+three seeds (RX 9060 XT, d = 384, k = 4,000, 5 epochs; agreement = labels equal to an FP32 assignment to the
+model's own centroids):
+
+| Text | Embedding model | Average cosine | Duplicates | Agreement, BF16 default | Recall, CPU | Recall, BF16 default | Recall, centered BF16 | Recall, native FP32 |
+|---|---|---|---|---|---|---|---|---|
+| English | bge-small-en-v1.5 | 0.431 | 505 | 99.9% | 1.000 | 0.998 | 0.998 | 0.998 |
+| English | e5-small-v2 | 0.722 | 4,959 | 99.9% | 0.996 | 0.997 | 0.997 | 0.997 |
+| English | multilingual-e5-small | 0.727 | 3,998 | 99.9% | 0.999 | 0.999 | 0.999 | 0.999 |
+| Chinese | bge-small-en-v1.5 (an English model) | 0.768 | 20,302 | 99.5% | 0.987 | 0.988 | 0.988 | 0.988 |
+| Chinese | multilingual-e5-small | 0.793 | 9,595 | 99.9% | 0.999 | 0.998 | 0.999 | 0.998 |
+
+The results at 20k and 100k rows are similar, and so are those of a single-topic subset (16,530 English
+articles on communes and municipalities, average cosine up to 0.785). The centered cast raised the agreement
+of the English model on Chinese text from 99.5% to more than 99.9%, without a change in recall. None of these sets is as tight
+as the synthetic one, so a gain in recall from the centered cast on real data is not shown. The average
+cosine alone does not predict the loss: to check your own data, compare the model's labels with an FP32
+assignment to its centroids.
 
 ## How the centroid updates work
 

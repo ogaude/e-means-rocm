@@ -465,7 +465,7 @@ which had to work around missing checks and the way the fork was installed.
 | **v0.2.9** | Small shapes: INT8/FP8 1.08× to 1.17× faster at 200k and 1M rows, BF16 1.13× at 200k (one label sort per chunk, fast kernel launch on ROCm), results unchanged | **released** 2026-11-28 |
 | **v0.2.10** | Spherical training with a centered `CastQuantizer` for low-contrast (tight-cone) embeddings: 99.8% label agreement with FP32 (BF16 default: 82%) at 1.16× to 1.29× the BF16 default's time, 3.2× to 6.2× faster than FP32; default paths unchanged | **released** 2026-12-01 |
 | **v0.2.11** | Triton 3.9 (torch 2.15.0+rocm10.1.0) with fast launch; explicit FP fusion, so the default change Triton 3.9 announces for 3.10 should not change results; a clear error for k > n; results unchanged in Triton's default environment | **released** 2026-12-01 |
-| **v0.2.12** | `memory_estimate()` covers `CastQuantizer`, centered or not, and counts memory it missed (many centroids with captured labels, native backend, more than 4,096 dimensions, raw byte and FP8 rows, shuffle, `check_finite`, `max_points_per_centroid`); training unchanged | **released** 2026-12-06 |
+| **v0.2.12** | `memory_estimate()` covers `CastQuantizer`, centered or not, and counts memory it missed (many centroids with captured labels, native backend, more than 4,096 dimensions, raw byte and FP8 rows, shuffle, `check_finite`, `max_points_per_centroid`); training unchanged | **released** 2026-12-07 |
 
 Not scheduled on either track:
 
@@ -487,7 +487,7 @@ Not scheduled on either track:
 
 ### Release history
 
-**v0.2.12 (2026-12-06, tag `e-means-rocm-v0.2.12`)**: `memory_estimate` covers cast quantizers and
+**v0.2.12 (2026-12-07, tag `e-means-rocm-v0.2.12`)**: `memory_estimate` covers cast quantizers and
 counts memory it missed.
 *Changes.* `memory_estimate` accepts a `QuantizedEmeans` with a `CastQuantizer`, centered or not. The
 cast need not be trained, so the check can run before the data is on the GPU; fitting the cast is not
@@ -509,6 +509,11 @@ counts the scratch memory of the epoch shuffle, the decoded rows of a cast with 
 now raise a `RuntimeError`, since training refuses them. Most estimates for the settings above go up, so a
 caller that compares them with a memory limit may now refuse a run it used to accept. With a small
 `max_points_per_centroid` they can go down, because only the subset is trained on. Training code is unchanged.
+*Documentation.* The e-means README (Low-contrast data) now has results on real text: with English and
+Chinese Wikipedia articles and three embedding models, up to 200k rows, the default BF16 conversion lost no
+meaningful deduplication recall (median of three seeds at most 0.002 below the CPU and native FP32). It no
+longer says that cosines around 0.95 are common with text embeddings, and it recommends the centered cast for
+low-contrast data only, or when the labels disagree with an FP32 assignment, not for deduplication in general.
 *Results* (RX 9060 XT, torch 2.14.0+rocm10.1.0, Triton 3.8.0; peak of PyTorch's allocator, input
 included, each run in a fresh process). The estimate was never below the peak in 578 runs, 354 with Triton
 and 224 native (median 1.21×, range 1.01× to 2.96×; 7 runs above 1.70×):
