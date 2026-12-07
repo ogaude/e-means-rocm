@@ -616,9 +616,12 @@ refusal); 398 passed with graph replay; 293 passed with the GPU hidden.
 encoded, decoding the codes for the statistics and the split path on the host (the device split
 writer takes uncentered casts only); not profiled.
 *Issues.* Not run on NVIDIA or with CuTe. The tight-cone gain was measured on synthetic
-data; the emeans-dify corpus that showed the problem (recall 0.46 against 0.85 on CPU at 100k
-rows) has not been re-run with it. Automatic `Emeans` keeps the uncentered BF16 default (no mean
-to fit without a sample), so callers opt in.
+data. After the release, emeans-dify measured v0.2.10 on data from the generator of its low-contrast
+test, where it had first seen the problem (also synthetic; d = 384, hybrid dedup recall against
+exact dedup, one run per size). At 21.5k / 53.75k / 107.5k rows: BF16 default
+0.864 / 0.658 / 0.519, centered BF16 0.928 / 0.875 / 0.842, native FP32 0.915 / 0.871 / 0.832, CPU
+`NumpyEmeans` 0.933 / 0.878 / 0.829. Larger sizes were not measured. Automatic `Emeans` keeps the
+uncentered BF16 default (no mean to fit without a sample), so callers opt in.
 
 **v0.2.9 (2026-11-28, tag `e-means-rocm-v0.2.9`)**: small shapes, host side.
 *Changes.* On the INT8/FP8 path, each chunk sorts its labels once, for the revival statistics
