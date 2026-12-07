@@ -830,8 +830,10 @@ class NumpyEmeans(_EmeansBase):
         """Train on x, or on a random subset when max_points_per_centroid binds.
 
         Return centroids and last-pass labels for every row of x (None with
-        capture disabled); rows left out of the subset get label -1. Only the
-        subset is read from x, so a memory-mapped array is not loaded whole.
+        capture disabled). Rows left out of the subset get label -1, and so do
+        those the only, partial pass skips when nepochs < 1 (otherwise the last
+        pass is full, also for a fractional nepochs). Only the subset is read
+        from x, so a memory-mapped array is not loaded whole.
         """
         keep = self._training_subset(len(x))
         if keep is None:

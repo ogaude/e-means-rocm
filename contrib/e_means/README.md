@@ -120,7 +120,7 @@ By default, you only need to configure the number of training passes (`nepochs`)
 
 ### Core configuration
 
-- **`nepochs`** (`float`, default: `5`): Number of training passes. Fractional values (such as 2.5) are supported. A value of 5 is typically sufficient to beat Lloyd's loss at convergence.
+- **`nepochs`** (`float`, default: `5`): Number of training passes. Fractional values (such as 2.5) are supported: the partial pass comes before the last one, which covers every training vector (2.5 runs a full, a half and a full pass). Below 1, the only pass is partial, and `train` returns label -1 for the vectors it skips. A value of 5 is typically sufficient to beat Lloyd's loss at convergence.
 - **`batch_law`** (`str`, default: `"auto"`): Determines how batch size is calculated:
     - `"auto"`: Picks `"quality"` at low dimension and `"throughput"` otherwise (see the note below).
     - `"throughput"`: Optimized for training speed.
@@ -190,7 +190,7 @@ em = Emeans(64, 1024, nepochs=5, seed=0)   # d and k, then any of the settings b
 |---|---|---|
 | `d` | required | Dimension of the vectors |
 | `k` | required | Number of clusters |
-| `nepochs` | `5` | Passes over the data, can be fractional |
+| `nepochs` | `5` | Passes over the data, can be fractional (the last pass is full unless `nepochs` is below 1) |
 | `assignment_backend` | `"auto"` | Kernels that find the nearest centroids. Auto picks CuTe in H100/H200 BF16, else Triton, else PyTorch |
 | `batch_law` | `"auto"` | Law that picks the batch size: `"throughput"` (equation 1), `"quality"` (equation 2), or `"auto"`, which picks between them (see the note on low dimension above) |
 | `batch_size` | chosen by the batch law | Batch size. If omitted, chosen by equation (1) or (2) |
@@ -201,7 +201,7 @@ em = Emeans(64, 1024, nepochs=5, seed=0)   # d and k, then any of the settings b
 | `verbose` | `False` | Prints one line of statistics per pass |
 | `assignment_chunk_size` | depends on the input | Rows searched at once. Memory and speed impact only |
 | `centroid_chunk_size` | `4096` | Centroids searched at once, PyTorch kernels only |
-| `capture_assignments` | `True` | Keeps each vector's label from the last pass (8 bytes per vector) |
+| `capture_assignments` | `True` | Keeps each vector's label from the last pass (8 bytes per vector; -1 for vectors that pass skips, with `nepochs` below 1) |
 | `closing_handover` | `True` | With captured labels and the default revival, vectors whose centroid moved during the last pass are assigned again at the end. Keeps up to 16 bytes per centroid for every 5 batches, and sorts them at the end: with many centroids and small batches, `False` saves memory |
 | `spherical` | `False` | Keeps the centroids on the unit sphere, for cosine similarity |
 | `check_finite` | `False` | Makes `train` and `accumulate` raise `ValueError` on NaN or infinite input (one pass over the data and one GPU synchronization per call) |

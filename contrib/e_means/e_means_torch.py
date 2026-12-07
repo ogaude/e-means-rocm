@@ -1519,7 +1519,9 @@ class Emeans(_EmeansBase):
         """Train on x, or on a random subset when max_points_per_centroid binds.
 
         Return centroids and last-pass labels for every row of x (None with
-        capture disabled); rows left out of the subset get label -1.
+        capture disabled). Rows left out of the subset get label -1, and so do
+        those the only, partial pass skips when nepochs < 1 (otherwise the last
+        pass is full, also for a fractional nepochs).
         """
         if self.check_finite:
             _require_finite(x, "x")
