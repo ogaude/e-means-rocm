@@ -4,8 +4,8 @@ AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob
 faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
-> **Status: v0.2.12 released (tag `e-means-rocm-v0.2.12`) for RX 9000 (gfx1200), installable with
-> `pip install emeans-rocm`; synced with upstream faiss `b14b3d69`. MI300X follows in v0.3.**
+> **Status: v0.2.13 released (tag `e-means-rocm-v0.2.13`) for RX 9000 (gfx1200), installable with
+> `pip install emeans-rocm`; synced with upstream faiss v1.16.1. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
 > and the rewritten kernels match PyTorch bit for bit in the numerics tests. Triton is 2.7× to 15× faster than
@@ -60,7 +60,7 @@ them, clone the repository (`git clone https://github.com/ogaude/e-means-rocm &&
 e-means-rocm`), install torch as above and `python -m pip install faiss-cpu numpy`; inside a
 clone, `tools/gpu_session/setup.sh` does the install and the next step for the detected target.
 
-The `faiss-cpu` wheel ships its own, older copy of `faiss/contrib/e_means`, which would shadow
+The `faiss-cpu` wheel ships upstream's own copy of `faiss/contrib/e_means`, without this fork's changes, which would shadow
 this repository. From the repository root, replace it with a symlink to the working tree (the
 wheel's copy is kept aside):
 
@@ -249,7 +249,7 @@ The split-K choice (below) does not affect training, whose batches are large.
   gives the same E4M3 code through Triton's conversion as through
   `tensor.to(torch.float8_e4m3fn)` (an opt-in test, `EMEANS_EXHAUSTIVE_TESTS=1`; the default run
   samples), and so do the scaled and affine encodes through a quantizer.
-- **Graph replay brings no speed-up on this card** (0.94× and 1.00×), so training runs eagerly
+- **Graph replay brings no speed-up on this card** for the non-balanced classes (0.94× and 1.00×), so training runs eagerly
   by default on ROCm; replay is verified and available with `EMEANS_ROCM_GRAPH_REPLAY=1`.
 - **Pitfalls for AMD code in general:** on ROCm `torch.cuda.get_device_capability()` returns gfx
   numbers ((12, 0) here), so a bare `>= (8, 0)` check silently matches AMD;
@@ -267,7 +267,7 @@ refused, but upstream's NVIDIA inline assembly does not run correctly on AMD. Mo
 
 | Area | Change |
 |---|---|
-| Kernels | The 10 PTX inline-assembly snippets in the EMA-update, split and FP8-cast kernels are replaced by plain Triton arithmetic. With fusion off, on NVIDIA (sm90) every float multiply, add and subtract compiles to an explicitly rounded `.rn` instruction as the assembly did, with an FMA only in the affine FP8 cast, where the assembly had one; halving now multiplies by 0.5 instead of dividing by 2 (the same value for every input). On the four AMD families it compiles without FMA contraction. |
+| Kernels | The 10 PTX inline-assembly snippets in the EMA-update, split and FP8-cast kernels are replaced by plain Triton arithmetic. With fusion off, on NVIDIA (sm90) every float multiply, add and subtract compiles to an explicitly rounded `.rn` instruction as the assembly did, with an FMA only in the affine FP8 cast, where the assembly had one; halving now multiplies by 0.5 instead of dividing by 2 (the same value for every input). On the four AMD families it compiles without FMA contraction. Since v1.16.1 upstream's own EMA update is plain Triton arithmetic too, and this fork uses it. |
 | Device detection | New `device_profile.py`: tells NVIDIA from AMD (ROCm reports both as `"cuda"`) and maps AMD chips to a family with its wavefront size, LDS budget and matrix-instruction support. |
 | Backend selection | `assignment_backend="auto"` picks Triton for FP32, FP16 and BF16 on the four families, so the default BF16 path works. Without Triton, auto falls back to PyTorch there (FP16/BF16 through `torch.addmm(out_dtype=)`, as explicit `native` already could upstream). The default FP32 → BF16 conversion is limited to the four families; other AMD GPUs keep FP32. CuTe and TMA descriptors are never selected on AMD. |
 | INT8 (v0.2) | INT8/UINT8 assignment on the four families' integer matrix instructions, with a per-family pipeline depth that fits in 64 KiB of LDS (upstream's three stages need up to 112 KiB outside gfx942). |
@@ -275,6 +275,7 @@ refused, but upstream's NVIDIA inline assembly does not run correctly on AMD. Mo
 | Upstream sync (v0.2.6) | faiss `b14b3d69` brought new PTX (revival statistics, the FP64 split step), now plain Triton arithmetic with fusion off (bit-equal to PyTorch on gfx1200); 12 new kernels checked for LDS (`tools/rocm_probe/lds_sweep.py`); an NVIDIA "SM90" batch-sum rule that also matched CDNA no longer does; NumPy fallbacks for three faiss C++ helpers missing from faiss-cpu 1.16.0; INT8/FP8 revival statistics in the fused Triton kernel, codes decoded there, instead of PyTorch scatter-adds. |
 | Tuning | Per-family settings in `triton_assignment.py`, tuned on RDNA4: `_AMD_DIRECT_CONFIGS` (FP32, FP16/BF16, FP8), `_AMD_INT8_CONFIGS` with `_AMD_INT8_SMALL_CONFIGS` (batches up to 4,096 rows; 2,048 at d = 256), `_AMD_SPLIT_K_MAX_ROW_BLOCKS`, and since v0.2.6 `_AMD_DIRECT_SECOND_CONFIGS` / `_AMD_INT8_SECOND_CONFIGS` for launches that also return the second-nearest distance. gfx950 gets a cap to fit 64 KiB of LDS (`_AMD_DIRECT_CONFIGS["cdna4"]`, `_AMD_SPLIT_K_STAGES`). Other families keep the NVIDIA-fitted settings; `_direct_config` is the one place the launcher's choice is made. Gains are under Results. |
 | Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
+| Upstream sync (v0.2.13) | faiss v1.16.1: balanced kernel launches set `enable_fp_fusion` explicitly, balanced graph replay is opt-in on ROCm, `memory_estimate` refuses `EmeansBalanced`, and its FP16/BF16 tests also run on AMD. |
 | Graph replay | Training uses the eager loop on ROCm (same results, only speed differs); `EMEANS_ROCM_GRAPH_REPLAY=1` opts in to replay. |
 | Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included. One upstream IVF test made robust to OpenBLAS builds. |
 
@@ -302,12 +303,12 @@ Supported data per GPU and the converters are in the kernel table of the
 - **NVIDIA has not been re-run on hardware.** "NVIDIA results unchanged" rests on mocked-device
   tests (backend selection, launch configurations) and on sm90 compiles of the rewritten
   kernels; the bit-level numerics tests have only run on AMD.
-- **Several GPUs** (`DistributedEmeans`, sharded centroids) are expected to work on AMD but are
+- **Several GPUs** (`DistributedEmeans`, `DistributedEmeansBalanced`, sharded centroids) are expected to work on AMD but are
   untested until v0.5; their tests stay skipped on ROCm.
 - **Balanced e-means is experimental on AMD GPUs** (`EmeansBalanced`, new in faiss v1.16.1). It trains
   on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. `memory_estimate`
   refuses it, FP16 runs may differ from run to run, and real data and other cards are untested. Details:
-  the Balanced e-means section of the [package README](contrib/e_means/README.md#balanced-e-means).
+  the Balanced e-means section of the [e-means README](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means).
   On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer.
 - **Fast kernel launch is verified on ROCm with Triton 3.8.x and 3.9.x only** (v0.2.9; 3.9 since
   v0.2.11). There the per-step
@@ -355,7 +356,7 @@ Supported data per GPU and the converters are in the kernel table of the
 
 Recorded development stack: ROCm 10.1.0, Python 3.14, torch 2.14.0+rocm10.1.0,
 triton 3.8.0+git669b31ac.rocm10.1.0, faiss-cpu 1.16.0, on an RX 9060 XT (gfx1200, 32 CUs, wave32, 64 KiB
-LDS per workgroup, 16 GB). Also tested since v0.2.11: torch 2.15.0+rocm10.1.0 with triton 3.9.0.
+LDS per workgroup, 16 GB). Also tested since v0.2.11: torch 2.15.0+rocm10.1.0 with triton 3.9.0; since v0.2.13: faiss-cpu 1.16.1.
 
 ### Running the tests
 
@@ -471,6 +472,7 @@ which had to work around missing checks and the way the fork was installed.
 | **v0.2.10** | Spherical training with a centered `CastQuantizer` for low-contrast (tight-cone) embeddings: 99.8% label agreement with FP32 (BF16 default: 82%) at 1.16× to 1.29× the BF16 default's time, 3.2× to 6.2× faster than FP32; default paths unchanged | **released** 2026-12-01 |
 | **v0.2.11** | Triton 3.9 (torch 2.15.0+rocm10.1.0) with fast launch; explicit FP fusion, so the default change Triton 3.9 announces for 3.10 should not change results; a clear error for k > n; results unchanged in Triton's default environment | **released** 2026-12-01 |
 | **v0.2.12** | `memory_estimate()` covers `CastQuantizer`, centered or not, and counts memory it missed (many centroids with captured labels, native backend, more than 4,096 dimensions, raw byte and FP8 rows, shuffle, `check_finite`, `max_points_per_centroid`); training unchanged | **released** 2026-12-07 |
+| **v0.2.13** | Synced with upstream faiss v1.16.1: balanced e-means (experimental on AMD GPUs); results and Triton training speed of the existing classes unchanged in every configuration compared | **released** 2026-12-07 |
 
 Not scheduled on either track:
 
@@ -491,6 +493,54 @@ Not scheduled on either track:
 | MI350 (gfx950), if the cloud offers one | measure its LDS limit and lift or keep the 64 KiB cap (see Known limitations) |
 
 ### Release history
+
+**v0.2.13 (2026-12-07, tag `e-means-rocm-v0.2.13`)**: synced with upstream faiss v1.16.1; balanced e-means,
+experimental on AMD GPUs.
+*Changes.* From upstream (`44f29b1c`, 2026-12-04): balanced e-means (`EmeansBalanced`, `NumpyEmeansBalanced` and
+their distributed versions), which keeps clusters close to equal in size with one learned bias per cluster, and updates
+its centroids from FP64 means and masses for batches above 2^24 rows; `step_batch(rows)`, which trains on one batch you supply and returns
+its labels, also on the existing classes; a reorganized training loop; a smaller test suite. Upstream's centroid-update
+kernel no longer uses PTX assembly, so this fork's replacement is dropped for upstream's (the same operations in the same
+order). For ROCm: every balanced kernel launch sets `enable_fp_fusion` explicitly, balanced training uses graph replay
+only with `EMEANS_ROCM_GRAPH_REPLAY=1`, and `memory_estimate` raises a `ValueError` for `EmeansBalanced`, whose GPU memory
+has not been measured. `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 and says so on older versions; everything else still
+runs on faiss-cpu 1.16.0. This fork's own training tests moved to separate files.
+*Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8 unless stated). The existing classes gave the same results in every
+configuration compared: centroid hashes of 12 trainings (FP32, FP16, BF16, spherical BF16, INT8, FP8 at 200k × 64 and 1M × 128, 3 epochs) are
+identical to v0.2.12's on Triton 3.8 and 3.9. The determinism matrix (100k × 768 Cohere embeddings, 1,024 clusters) repeats bit
+for bit in all 32 supported configurations on both stacks, with the same centroids and labels as v0.2.11. Training time against v0.2.12 (medians
+of 5 alternating rounds, fresh processes, Triton backend, graph replay off, 5 formats): 0.998× to 1.009× at 1M × 128, 1M × 768 and 4M × 128;
+0.92× to 1.01× at 200k × 64 and 500k × 384, where runs take 0.03 to 0.25 s. `memory_estimate` was never below the
+measured peak in 197 new runs (1.01× to 2.96×), six of them with batches above 2^24 rows (existing classes).
+Balanced e-means against `NumpyEmeansBalanced` (synthetic data with uneven clusters, 8 epochs of which 4 polish; median
+of 5 seeds; loss is the mean squared distance to the assigned centroid):
+
+| Vectors, clusters | Class | Loss | Largest cluster / mean |
+|---|---|---|---|
+| 60k × 32, 256 | CPU | 36.64 | 1.31 |
+| | GPU, BF16 | 36.56 | 1.29 |
+| | GPU, FP16 | 36.68 | 1.28 |
+| 200k × 128, 1,024 | CPU | 170.9 | 1.36 |
+| | GPU, BF16 | 170.7 | 1.36 |
+| | GPU, FP16 | 172.9 | 1.34 |
+
+Single seeds vary more: FP16 at 60k × 32 was between 36.62 and 38.53 (CPU: 35.44 to 36.84), and at 200k × 128 between 167.7 and
+181.1 (CPU: 166.9 to 176.4). Balance costs loss and time: on the same data (seed 0, BF16) plain `Emeans` had a loss of 29.9
+instead of 36.9 and a largest cluster of 1.72 instead of 1.25 times the mean at 60k × 32, and 124.4 instead of 170.7 and 2.02 instead of
+1.36 at 200k × 128. It trained in 0.03 and 0.06 s, against about 0.7 s for balanced training (repeated runs in one process).
+
+Tests on gfx1200: 287 passed and 32 skipped with faiss-cpu 1.16.1 (280 and 39 with 1.16.0), 289 and 30 with graph
+replay, 287 and 32 on Triton 3.9 with every fast launch checked, and 189 and 129 with the GPU hidden (faiss-cpu 1.16.0). There are fewer tests than in v0.2.12 because upstream
+removed many. The v0.2.12 tests, run once against the new code, gave 398 passed, 88 skipped and 17 failures (subtests included). All 17 fail on changed
+internals or names (a new kernel argument, a moved private constant, the new public classes), not on a training result; three of them stop before they check one.
+*Hypotheses.* Balanced FP16 runs at 200k × 128 differ from run to run probably because some sums use atomic additions;
+BF16 runs repeated bit for bit, and so did FP16 with `torch.use_deterministic_algorithms(True)`.
+*Issues.* Balanced e-means on AMD was checked on one card with synthetic data only, and its quality and repeatability on Triton 3.8 only (on 3.9 only its
+tests ran). FP16 at 200k × 128 gave 4 different results in 5 runs, and 2 in 5 with graph replay. Real data, the other AMD families,
+several GPUs and its GPU memory are not measured, and its kernel settings are upstream's, chosen on an H100. Graph replay looked faster for balanced
+training (0.19 s against about 0.7 s at 60k × 32, 0.33 to 0.37 s against 0.63 s at 200k × 128), but these are repeated runs in one process, not an
+alternating comparison, so it stays opt-in. Upstream's new Triton centroid update for IVF training stays
+NVIDIA-only here; AMD GPUs use the PyTorch update there. NVIDIA has not been re-run on hardware.
 
 **v0.2.12 (2026-12-07, tag `e-means-rocm-v0.2.12`)**: `memory_estimate` covers cast quantizers and
 counts memory it missed.
@@ -795,17 +845,17 @@ tools/gpu_session/    setup + one-shot session runner for a cloud GPU VM (see it
 
 This repository starts from [facebookresearch/faiss](https://github.com/facebookresearch/faiss)
 `main` at commit `14392c952788ca1d6980361cf01d1c8736afc4db` (2026-11-18) and is synced to
-`b14b3d693161c7b1cbc5f2e398c8234b42b04c8b` (2026-11-25). Upstream code enters only through
+v1.16.1, `44f29b1cbd60a48af764a37d2eacf3fbe3bd004f` (2026-12-04). Upstream code enters only through
 unmodified import commits: `d6e4215` (the first snapshot of `contrib/e_means`, `benchs/e_means`
-and the e-means tests) and `7268fac` (the same paths at `b14b3d69`), each merged into `main`. So
-`git diff 7268fac -- contrib benchs tests` shows exactly what this fork changes in faiss's
-files. Those paths mirror faiss, so changes to them apply to a faiss checkout at `b14b3d69` (`git diff 7268fac main -- contrib benchs tests > fork.patch`, then `git apply fork.patch`); `README.md`, `pyproject.toml`,
+and the e-means tests), `7268fac` (the same paths at `b14b3d69`) and `c17cb7f` (at v1.16.1), each merged into `main`. So
+`git diff c17cb7f -- contrib benchs tests` shows exactly what this fork changes in faiss's
+files. Those paths mirror faiss, so changes to them apply to a faiss checkout at v1.16.1 (`git diff c17cb7f main -- contrib benchs tests > fork.patch`, then `git apply fork.patch`); `README.md`, `pyproject.toml`,
 `tools/` and `.gitignore` belong to this fork only. To see what upstream changed since the last sync:
 
 ```bash
 git clone --depth 1 --filter=blob:none --sparse https://github.com/facebookresearch/faiss.git /tmp/faiss
 git -C /tmp/faiss sparse-checkout set contrib/e_means benchs/e_means tests
-mkdir -p /tmp/snapshot && git archive 7268fac contrib/e_means | tar -x -C /tmp/snapshot
+mkdir -p /tmp/snapshot && git archive c17cb7f contrib/e_means | tar -x -C /tmp/snapshot
 diff -r /tmp/snapshot/contrib/e_means /tmp/faiss/contrib/e_means
 ```
 

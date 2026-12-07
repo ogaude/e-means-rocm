@@ -304,7 +304,7 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
   allocator capped at the estimate 138 of 158 settings trained, and all did with 25% more (the `0.8` above). Graph
   replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm) and CuTe's row workspaces are not
   counted; with replay, 57 of 57 settings trained with 50% more. It comes from the code and these measurements, so leave some room for settings outside them too. FP8,
-  INT8 and custom quantizers raise a `ValueError`; INT8 and UINT8 rows need `QuantizedEmeans`.
+  INT8 and custom quantizers, and `EmeansBalanced`, raise a `ValueError` on a GPU; INT8 and UINT8 rows need `QuantizedEmeans`.
 
 
 ### Data too big for memory
@@ -520,7 +520,7 @@ Which implementation your run will use (CuTe, Triton, PyTorch) is automatically 
 **More on AMD GPUs.**
 - The CuTe kernels are NVIDIA H100/H200 only; `assignment_backend="cute"` raises an error on AMD.
 - Training uses the plain (eager) loop on AMD, not CUDA-graph replay. Results are the same, only
-  speed differs. Replay works on the RX 9060 XT but gave no measurable speed-up there, so it is
+  speed differs. Replay works on the RX 9060 XT but gave no measurable speed-up there for the non-balanced classes, so it is
   opt-in: set `EMEANS_ROCM_GRAPH_REPLAY=1`.
 - Fast kernel launch (v0.2.9; Triton 3.9 since v0.2.11): on ROCm with Triton 3.8.x or 3.9.x, the per-step Triton kernels are
   launched through their cached compiled kernel instead of Triton's per-launch argument
@@ -743,7 +743,7 @@ from faiss.contrib.e_means import NumpyEmeansBalanced, EmeansBalanced
 em = NumpyEmeansBalanced(64, 1024)          # only d and k: the recipe below
 centroids, labels = em.train(x)             # x: float32 NumPy array (n, 64)
 
-# On a GPU, with PyTorch tensors (Triton or CuTe kernels, CUDA graphs)
+# On a GPU, with PyTorch tensors (Triton or CuTe kernels, CUDA graphs; on AMD Triton, graphs opt-in)
 em = EmeansBalanced(64, 1024)
 centroids, labels = em.train(xg)            # xg: tensor on the GPU
 distances, labels = em.assign(xg)           # balanced routing: the bias is kept
@@ -756,7 +756,7 @@ On a GPU, balanced training needs Triton, also with `assignment_backend="native"
 **Experimental on AMD GPUs.** `EmeansBalanced` was checked on one card, an RX 9060 XT (RX 9000 family), with synthetic data only:
 
 - It trains with FP32 (converted to BF16), FP16 and BF16 data, on the Triton and PyTorch assignment backends.
-- Over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced`, with a similar balance (largest cluster 1.3 to 1.4 times the average).
+- Over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
 - BF16 runs repeated bit for bit. FP16 runs at 200k × 128 did not, unless `torch.use_deterministic_algorithms(True)` was set.
 - Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
 - `memory_estimate` refuses it. Real data, other AMD cards and several GPUs are untested, and its kernel settings are upstream's, chosen on an H100.
