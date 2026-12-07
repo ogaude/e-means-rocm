@@ -36,7 +36,7 @@ environment with `faiss-gpu`, install it with `--no-deps` to keep pip's faiss-cp
 git+https://github.com/ogaude/e-means-rocm"`, or `python -m pip install .` from a clone.
 
 The package's import name is `emeans_rocm`. It holds the same code as `contrib/e_means` and
-sits next to the installed faiss, whose own `faiss.contrib.e_means` (upstream's, older copy)
+sits next to the installed faiss, whose own `faiss.contrib.e_means` (upstream's, without this fork's changes)
 it leaves alone:
 
 ```python
@@ -105,7 +105,8 @@ emeans-core does not expose, such as tensors already on the GPU or your own trai
 "Compile-checked" means that every kernel configuration the launcher can pick for that target
 compiles within its shared-memory (LDS) budget, checked by GPU-free tests
 (`torch_test_e_means_launch_config.py`, `torch_test_e_means_int8_compile.py`), and is selected
-automatically, but has not been run. They use the NVIDIA-fitted tile settings, except that INT8
+automatically, but has not been run. The balanced e-means kernels (v0.2.13) are not part of these checks: whether they fit the
+LDS of the families other than RDNA 4 is unchecked. The compile-checked families use the NVIDIA-fitted tile settings, except that INT8
 gets a pipeline depth that fits the family's LDS, and gfx950 a 64-row tile and one split-K stage
 (see Known limitations). Sibling chips
 (gfx1101, gfx1201, ...) are matched by family. Other AMD GPUs fall back to native FP32 through
@@ -192,8 +193,7 @@ The split-K choice (below) does not affect training, whose batches are large.
   (FP8), of which 5.7 ms and 5.3 ms are the EMA update of the axes (`_removal_update_kernel`).
 - **INT8 and FP8 need their own settings even more** (v0.2 measurements, before cost-based
   revival). With the NVIDIA-fitted settings for both,
-  INT8 trained 0.83× to 1.27× as fast as BF16; with the tuned ones for both, 1.00× to 1.37×
-  (same run as the tuning-gain table). The largest INT8 kernel gains
+  INT8 trained 0.83× to 1.27× as fast as BF16; with the tuned ones for both, 1.00× to 1.37×. The largest INT8 kernel gains
   (5× to 10×) are at d ≤ 64, where upstream pads every row to 128. One pipeline stage won on
   every INT8 and FP8 shape swept.
 - **Settings tuned at one batch size can lose at another.** The v0.1 BF16 settings for d ≤ 64,
@@ -222,8 +222,8 @@ Upstream e-means does not use its GPU kernels on AMD. Automatic selection treats
 no fast backend, so by default only native FP32 through plain PyTorch works, and the default
 FP32 → BF16 conversion makes `Emeans(d, k).train(x)` raise an error; native FP32 needs
 `QuantizedEmeans(d, k, quantizer=None)`. An explicit `assignment_backend="triton"` is not
-refused, but upstream's NVIDIA inline assembly does not run correctly on AMD. Most GPU tests
-(Triton, FP16/BF16, INT8, FP8) are skipped on ROCm.
+refused, but upstream's NVIDIA inline assembly does not run correctly on AMD. Its INT8 and FP8 tests and part
+of its Triton tests are skipped on ROCm.
 
 | Area | Change |
 |---|---|
@@ -237,7 +237,7 @@ refused, but upstream's NVIDIA inline assembly does not run correctly on AMD. Mo
 | Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
 | Upstream sync (v0.2.13) | faiss v1.16.1: balanced kernel launches set `enable_fp_fusion` explicitly, balanced graph replay is opt-in on ROCm, `memory_estimate` refuses `EmeansBalanced`, and its FP16/BF16 tests also run on AMD. |
 | Graph replay | Training uses the eager loop on ROCm (same results, only speed differs); `EMEANS_ROCM_GRAPH_REPLAY=1` opts in to replay. |
-| Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included. One upstream IVF test made robust to OpenBLAS builds. |
+| Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included.  |
 
 Supported data per GPU and the converters are in the kernel table of the
 [e-means README](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#kernels).
@@ -284,11 +284,11 @@ Supported data per GPU and the converters are in the kernel table of the
 - **`NumpyEmeans` with as many clusters as rows (n == k) often does not return a permutation, and
   k > n without `init_centroids` fails.** With cluster revival on, a one-row cluster can lose its row while the centroids
   move; revival then splits another cluster into it, and a split late in training leaves one cluster
-  empty and another with two rows. Upstream faiss-cpu 1.16 behaves the same way (at n = k = 6 with
+  empty and another with two rows. Upstream faiss-cpu 1.16.0 behaves the same way (at n = k = 6 with
   threshold 0.1, every run had a revival split, in both; the late-split explanation is our reading). The rates depend on the size and
   the revival mode (100 seeds, d 8, 5 epochs, spherical, clustered data, n == k from 6 to 32): with `unused_threshold=0.1`, 52% to 100% of runs upstream and 67%
-  to 100% here; with this port's default cost-based revival, 26% to 100% (upstream's default
-  behaves as 0.1). With revival off (`unused_threshold=0`) no run failed, at n == k nor with n
+  to 100% here; with this port's default cost-based revival, 26% to 100% (1.16.0's default
+  behaves as 0.1; faiss-cpu 1.16.1 also defaults to cost-based revival, and its rates were not measured). With revival off (`unused_threshold=0`) no run failed, at n == k nor with n
   slightly above k, so callers that need one row per cluster should turn revival off. With k > n,
   upstream raises an unrelated `IndexError` (NumPy) or tensor shape error (PyTorch) whatever the
   revival setting (facebookresearch/faiss#6017); since v0.2.11 this port raises a `ValueError` that
@@ -310,7 +310,7 @@ Supported data per GPU and the converters are in the kernel table of the
   including INT8. Re-measured on v0.2.11 with both tested stacks (torch 2.14 with Triton 3.8,
   torch 2.15 with Triton 3.9): all 32 supported configurations of the matrix repeated bit for bit
   (four runs each, two processes, with and without deterministic mode), and Triton 3.9 gave the
-  same centroids as 3.8 in every one.
+  same centroids as 3.8 in every one. The same matrix on v0.2.13 repeated in all 32 on both stacks, with v0.2.11's centroids and labels.
 
 ## Development
 
@@ -349,12 +349,6 @@ skips the three tests that check the faiss layout itself.
   against PyTorch and correctly rounded references, and `torch_test_e_means_fp8_amd.py` checks
   the FP8 encodes (plain, scaled, affine) and the `ldexp` replacement against PyTorch;
   `EMEANS_EXHAUSTIVE_TESTS=1` adds the encode of every FP32 value up to 448.
-- `torch_test_e_means_ivf.py::TestIVFFlat::test_all_probes_split_tiles_empty_lists_and_ties`
-  failed by one rounding step on this torch build, also on the unmodified upstream snapshot:
-  the ROCm wheels use OpenBLAS, whose FP32 CPU matmul results depend on the matrix shape, so the
-  index's batched products and the test's single product could differ in the last bit. The
-  test now requires identical ids and scores within FP32 rounding of the represented operands;
-  on the test's data, unrepresented (FP32) operands miss that bound by about 100 times.
 
 ### Tools
 
@@ -396,8 +390,7 @@ GitHub Actions has no GPU, so CI runs the GPU-free part of the suite; GPU runs s
 
 ## Releases
 
-The latest release is v0.2.13: upstream faiss v1.16.1, with balanced e-means (experimental on AMD GPUs). Every release, with its
-measured results and known issues, is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
+The latest release is v0.2.13: upstream faiss v1.16.1, with balanced e-means (experimental on AMD GPUs). Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
 
 ## Roadmap
 
@@ -436,7 +429,7 @@ Not scheduled:
 
 ```
 pyproject.toml        builds contrib/e_means as the package emeans-rocm (import name emeans_rocm)
-CHANGELOG.md          every release: changes, measured results, known issues
+CHANGELOG.md          every release, newest first
 contrib/e_means/      e-means source (upstream + ROCm changes); its README is the user guide
 benchs/e_means/       upstream benchmarks and demos
 tests/                e-means tests (upstream + new ROCm tests)

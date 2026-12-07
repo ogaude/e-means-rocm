@@ -1,14 +1,18 @@
 # Changelog
 
-Releases of [emeans-rocm](https://github.com/ogaude/e-means-rocm), newest first. Each entry gives what changed, the measured results with
-their setup, hypotheses (unmeasured explanations) and known issues. Numbers are those measured for that release and are not
-updated later; current results and limitations are in the [README](README.md).
+Releases of [emeans-rocm](https://github.com/ogaude/e-means-rocm), newest first. Entries from v0.2.9 on give what changed, the
+measured results, hypotheses (unmeasured explanations) and known issues in separate parts; older entries are shorter. Numbers are
+those measured for that release, unless the text names a later measurement; current results and limitations are in the [README](README.md).
+
+Training speeds in v0.2.6 to v0.2.9 use one benchmark unless an entry says otherwise (`tools/bench_train.py`): warm `train()` runs of 3 epochs
+on an RX 9060 XT, on random FP32 data converted to each format (INT8 and FP8 encoded before timing), at three shapes:
+200k × 64 with 1,024 centroids, 1M × 128 with 4,096 and 4M × 128 with 16,384.
 
 ## v0.2.13 (2026-12-07)
 
 Tag `e-means-rocm-v0.2.13`.
 
-**Summary:** Synced with upstream faiss v1.16.1: balanced e-means (experimental on AMD GPUs); results and Triton training speed of the existing classes unchanged in every configuration compared.
+**Summary:** Synced with upstream faiss v1.16.1: balanced e-means (experimental on AMD GPUs); the existing classes give the same results in every configuration compared, at the same Triton training speed from 1M rows (0.998× to 1.009× of v0.2.12's time) and 0.92× to 1.01× of its time at the smaller shapes.
 
 *Changes.* From upstream (`44f29b1c`, 2026-12-04): balanced e-means (`EmeansBalanced`, `NumpyEmeansBalanced` and
 their distributed versions), which keeps clusters close to equal in size with one learned bias per cluster, and updates
@@ -23,9 +27,12 @@ runs on faiss-cpu 1.16.0. This fork's own training tests moved to separate files
 *Documentation.* The release history moved from the README to this file, and the README's Roadmap lists planned work only.
 
 *Integrations.* The README now points to [emeans-core](https://github.com/ogaude/emeans-core) as the one integration path, in place of the
-separate emeans-haystack and emeans-dify entries; the framework integrations on top of it are in progress. emeans-core 0.2.0's own tests with this version: 277 passed and 55 skipped on the CPU in
-a clean environment (faiss-cpu 1.16.0). On the RX 9060 XT 331 passed and 1 failed, as with v0.2.12: a comparison with recorded CPU results,
-which passes in the clean environment; the development environment's faiss uses this repository's e-means instead of the stock copy.
+separate emeans-haystack and emeans-dify entries; the framework integrations on top of it are in progress. emeans-core 0.2.0's own tests with
+this version installed: 277 passed and 55 skipped on the CPU in a clean environment (faiss-cpu 1.16.0). On the CPU emeans-core uses faiss's own
+e-means, so that run shows only that installing this version next to it breaks nothing. On the RX 9060 XT 331 passed and 1 failed: a
+comparison with recorded CPU results, which passes in the clean environment. The likely cause is that the development environment's faiss
+uses this repository's e-means instead of the stock copy. The same test failed with the v0.2.12 package installed, but in that same
+environment, so this does not show whether v0.2.12's CPU code fails it too.
 
 *Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8 unless stated). The existing classes gave the same results in every
 configuration compared: centroid hashes of 12 trainings (FP32, FP16, BF16, spherical BF16, INT8, FP8 at 200k × 64 and 1M × 128, 3 epochs) are
@@ -52,7 +59,7 @@ instead of 36.9 and a largest cluster of 1.72 instead of 1.25 times the mean at 
 1.36 at 200k × 128. It trained in 0.03 and 0.06 s, against about 0.7 s for balanced training (repeated runs in one process).
 
 Tests on gfx1200: 287 passed and 32 skipped with faiss-cpu 1.16.1 (280 and 39 with 1.16.0), 289 and 30 with graph
-replay, 287 and 32 on Triton 3.9 with every fast launch checked, and 189 and 129 with the GPU hidden (faiss-cpu 1.16.0). There are fewer tests than in v0.2.12 because upstream
+replay, 287 and 32 on Triton 3.9 with every fast launch checked, and 190 and 129 with the GPU hidden (faiss-cpu 1.16.0). There are fewer tests than in v0.2.12 because upstream
 removed many. The v0.2.12 tests, run once against the new code, gave 398 passed, 88 skipped and 17 failures (subtests included). All 17 fail on changed
 internals or names (a new kernel argument, a moved private constant, the new public classes), not on a training result; three of them stop before they check one.
 
@@ -188,7 +195,7 @@ of ROCm 10.1's behaviour, not traced inside the runtime.
 *Issues.* The first fits after upgrading compile many kernels again: the first whole Triton 3.8 test
 suite after the change took 10 min 21 s, the next ones 1 min 44 s. Triton's cache key includes each
 kernel's source line (`JITFunction.cache_key`), and the change moved the kernels in
-`triton_assignment.py`; that this caused the recompile is likely (the first run printed 2,455
+`triton_assignment.py`; that this caused the recompile is likely (the first run printed 2,453
 compile-time warnings, the next 8) but not tested on its own. Triton 3.10 is untested, and
 fast launch is off there. NVIDIA is not run.
 
@@ -316,7 +323,7 @@ INT8 Triton runs repeat bit for bit with revival on (v0.2.5: only FP16 and FP8).
 passed and 88 skipped on gfx1200 (391 passed with graph replay); two new INT8 tests (the second also checks that both code-sum paths give the same bits).
 
 Against v0.2.5, INT8 trains 2.13× and 1.27× faster at 1M × 128 and 4M × 128 (same-day runs of each version); at 200k × 64 it runs at 0.65× of v0.2.5, where
-BF16 is at 0.79×.
+BF16 is at 0.79× (v0.2.7 runs).
 
 ## v0.2.6 (2026-11-26)
 
@@ -421,7 +428,9 @@ gives bit-identical training runs. 284 tests passed eager, 288 with graph replay
 
 Tag `e-means-rocm-v0.2.1`.
 
-Fixes from an independent review. gfx950
+**Summary:** Fixes from an independent review.
+
+gfx950
 (MI350) capped to fit 64 KiB of LDS (its BF16/FP16 128-row tile and two-stage split-K needed
 96 KiB; to be tested on hardware); a GPU-free test of every launch configuration on all four
 AMD families; sm90 compiles of the split and FP8-cast kernels; FP8 quantized-encode parity and
