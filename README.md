@@ -81,17 +81,17 @@ error. Reinstall with `python -m pip install .` after changes, or work through t
 
 ## Integrations
 
-Projects that use this port. Each is maintained in its own repository, which states the
-emeans-rocm version it needs.
+[emeans-core](https://github.com/ogaude/emeans-core) is the way to use this port from an application or a
+framework. It is a separate package that clusters plain numpy matrices and finds near-duplicate rows, on the
+CPU or on a GPU; on AMD GPUs its engine is emeans-rocm. Install a ROCm build of torch first, then:
 
-| Project | For | What it provides |
-|---|---|---|
-| [emeans-haystack](https://github.com/ogaude/emeans-haystack) | Haystack 3.x | e-means clustering components (`pip install emeans-haystack`) |
-| [emeans-dify](https://github.com/ogaude/emeans-dify) | Dify | Dedup, clustering and diversity rerank through a CPU/ROCm sidecar and two Dify plugins |
+```bash
+pip install "emeans-core[rocm]"
+```
 
-Several releases here answered their reports: the pre-flight checks of v0.2.2 came from
-emeans-haystack, the spherical centered casts of v0.2.10 and the k > n error of v0.2.11 from
-emeans-dify (see Roadmap and Release history).
+**In progress:** the framework integrations are being moved onto emeans-core and tuned, so none is listed here for
+now. emeans-core itself is alpha. It states the emeans-rocm versions it accepts (0.2.0: `>=0.2.5,<0.3`). Use emeans-rocm directly for what
+emeans-core does not expose, such as tensors already on the GPU or your own training loop.
 
 ## Target GPUs
 
@@ -456,8 +456,7 @@ could be released without waiting for cloud access, and the later versions moved
 
 **Integration track**
 
-These came from the downstream integrations (see Integrations), starting with emeans-haystack,
-which had to work around missing checks and the way the fork was installed.
+These came from projects that use this port. Integration work now goes through emeans-core (see Integrations).
 
 | Release | Scope | Status |
 |---|---|---|
@@ -505,6 +504,10 @@ order). For ROCm: every balanced kernel launch sets `enable_fp_fusion` explicitl
 only with `EMEANS_ROCM_GRAPH_REPLAY=1`, and `memory_estimate` raises a `ValueError` for `EmeansBalanced`, whose GPU memory
 has not been measured. `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 and says so on older versions; everything else still
 runs on faiss-cpu 1.16.0. This fork's own training tests moved to separate files.
+*Integrations.* The README now points to [emeans-core](https://github.com/ogaude/emeans-core) as the one integration path, in place of the
+separate emeans-haystack and emeans-dify entries; the framework integrations on top of it are in progress. emeans-core 0.2.0's own tests with this version: 277 passed and 55 skipped on the CPU in
+a clean environment (faiss-cpu 1.16.0). On the RX 9060 XT 331 passed and 1 failed, as with v0.2.12: a comparison with recorded CPU results,
+which passes in the clean environment; the development environment's faiss uses this repository's e-means instead of the stock copy.
 *Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8 unless stated). The existing classes gave the same results in every
 configuration compared: centroid hashes of 12 trainings (FP32, FP16, BF16, spherical BF16, INT8, FP8 at 200k × 64 and 1M × 128, 3 epochs) are
 identical to v0.2.12's on Triton 3.8 and 3.9. The determinism matrix (100k × 768 Cohere embeddings, 1,024 clusters) repeats bit
