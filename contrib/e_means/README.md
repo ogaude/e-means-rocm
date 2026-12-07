@@ -753,6 +753,16 @@ print(em.bias.shape)                        # one bias per cluster
 
 On a GPU, balanced training needs Triton, also with `assignment_backend="native"`. It accepts FP32 data (converted to BF16), FP16 and BF16, and refuses other types. The NumPy and CPU PyTorch classes have no such requirement.
 
+**Experimental on AMD GPUs.** `EmeansBalanced` was checked on one card, an RX 9060 XT (RX 9000 family), with synthetic data only:
+
+- It trains with FP32 (converted to BF16), FP16 and BF16 data, on the Triton and PyTorch assignment backends.
+- Over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced`, with a similar balance (largest cluster 1.3 to 1.4 times the average).
+- BF16 runs repeated bit for bit. FP16 runs at 200k × 128 did not, unless `torch.use_deterministic_algorithms(True)` was set.
+- Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
+- `memory_estimate` refuses it. Real data, other AMD cards and several GPUs are untested, and its kernel settings are upstream's, chosen on an H100.
+
+On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer; with an older version it raises an error that says so.
+
 **The training budget.** `nepochs` is the whole budget, in passes over the data (default 25). The last `polish_epochs` of them (default round(0.4 × `nepochs`), so 10 of 25) are the polish: the centroids are frozen and only the bias keeps learning, which is what makes the clusters even. The other `nepochs - polish_epochs` passes (15 of 25) train the centroids and the bias together. The batch size and step size come from the scaling laws at the training passes (the quality law, 8 times smaller than the default throughput law at high dimension). So `EmeansBalanced(d, k, nepochs=10)` trains for 6 passes and polishes for 4.
 
 **Three ways to train.**
@@ -795,7 +805,7 @@ centroids = model.finalize()
 | `donor_rule` | `"proportional"` | Which live cluster a split takes: drawn in proportion to usage, or `"largest"` (the most used clusters first) |
 | `split_eps` | `1e-4` | Size of the split's relative perturbation (faiss's multiplicative split) |
 | `alpha_min_factor` | `0.0` | Floor of the centroid step's cosine schedule, as a fraction of `alpha0`: 0 anneals it to zero (plain e-means stops at 0.1) |
-| `cuda_graphs` | `True` | On a GPU with 16-bit data, replays each kind of step as one CUDA graph (`EmeansBalanced` only) |
+| `cuda_graphs` | `True` | On a GPU with 16-bit data, replays each kind of step as one CUDA graph (`EmeansBalanced` only; on ROCm also needs `EMEANS_ROCM_GRAPH_REPLAY=1`) |
 
 The other arguments (`d`, `k`, `batch_size`, `alpha0`, `seed`, `verbose`, `max_points_per_centroid`, `assignment_chunk_size`, `centroid_chunk_size`, `assignment_backend`, `capture_assignments`) mean the same as for `Emeans`. `NumpyEmeansBalanced` has no `centroid_chunk_size`, `assignment_backend` or `cuda_graphs`.
 

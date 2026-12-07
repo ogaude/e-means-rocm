@@ -219,7 +219,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     ROCm, then a 25% margin on everything but the input. A centered cast adds the
     FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
     (``CastQuantizer.train``) happens before ``train`` and is not counted. FP8, INT8 and
-    custom quantizers (a ValueError) and several GPUs are not covered.
+    custom quantizers and ``EmeansBalanced`` (a ValueError) and several GPUs are not covered.
 
     The bound is on allocated bytes (``torch.cuda.max_memory_allocated``). PyTorch's
     allocator reserves more than that: leave 25% above the estimate, or 50% with graph replay. Graph replay (the
@@ -237,6 +237,11 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
                        _resolve_recipe)
     from .e_means_torch import _HANDOVER_CHUNK
 
+    from .e_means_balanced import EmeansBalanced
+
+    if isinstance(model, EmeansBalanced):
+        raise ValueError("memory_estimate does not cover %s: its GPU memory has not been "
+                         "measured" % type(model).__name__)
     device = torch.device(device)
     named = _as_dtype(dtype)
     dtype = named if named is not None else dtype

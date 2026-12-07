@@ -304,6 +304,11 @@ Supported data per GPU and the converters are in the kernel table of the
   kernels; the bit-level numerics tests have only run on AMD.
 - **Several GPUs** (`DistributedEmeans`, sharded centroids) are expected to work on AMD but are
   untested until v0.5; their tests stay skipped on ROCm.
+- **Balanced e-means is experimental on AMD GPUs** (`EmeansBalanced`, new in faiss v1.16.1). It trains
+  on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. `memory_estimate`
+  refuses it, FP16 runs may differ from run to run, and real data and other cards are untested. Details:
+  the Balanced e-means section of the [package README](contrib/e_means/README.md#balanced-e-means).
+  On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer.
 - **Fast kernel launch is verified on ROCm with Triton 3.8.x and 3.9.x only** (v0.2.9; 3.9 since
   v0.2.11). There the per-step
   Triton kernels skip Triton's per-launch argument specialization (7.4 µs instead of 9.1 µs per

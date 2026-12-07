@@ -361,6 +361,8 @@ def largest_donors_fixed(weights, receivers, dead=None):
 class EmeansBalanced(Emeans):
     """Balanced E-means on tensors: ``Emeans`` plus a per-centroid bias.
 
+    Experimental on AMD GPUs: checked on one RX 9060 XT with synthetic data (see the README).
+
     Assignment is argmin_j (||x - c_j||^2 - b_j). After every batch the bias
     follows the B.3 size band: with m_j the rows the batch sent to cluster j and
     Q = B / k the fair share,

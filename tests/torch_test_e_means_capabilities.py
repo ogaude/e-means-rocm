@@ -11,7 +11,7 @@ from unittest import mock
 
 import torch
 
-from faiss.contrib.e_means import Emeans, QuantizedEmeans, memory_estimate, supported
+from faiss.contrib.e_means import Emeans, EmeansBalanced, QuantizedEmeans, memory_estimate, supported
 from faiss.contrib.e_means import capabilities
 from faiss.contrib.e_means.torch_backend import CuteBackend, TritonBackend
 from faiss.contrib.e_means.quantizer import CastQuantizer
@@ -172,6 +172,12 @@ class MemoryEstimateTest(unittest.TestCase):
                             100, torch.float32, "cuda:0")
         with self.assertRaises(ValueError):
             memory_estimate(Emeans(8, 4), 0, torch.float32, "cuda:0")
+
+    def test_balanced_is_refused(self):
+        model = EmeansBalanced(8, 4)
+        self.assertEqual(memory_estimate(model, 100, torch.float32, "cpu"), 0)
+        with self.assertRaisesRegex(ValueError, "does not cover EmeansBalanced"):
+            memory_estimate(model, 100, torch.float32, "cuda:0")
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_closing_piece_matches_the_kernel(self):
