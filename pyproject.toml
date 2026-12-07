@@ -35,6 +35,7 @@ dependencies = ["numpy", "faiss-cpu"]
 
 [project.urls]
 Source = "https://github.com/ogaude/e-means-rocm"
+Changelog = "https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md"
 Upstream = "https://github.com/facebookresearch/faiss/tree/main/contrib/e_means"
 
 [tool.hatch.build.targets.wheel]
