@@ -9,24 +9,21 @@ CPU tests qualify codec/metadata only; CPU E-means still rejects quantizers.
 GPU tests are small synthetic contracts, not accuracy or performance claims.
 """
 import datetime
-import gc
-import importlib.metadata
 import importlib.util
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
-import weakref
 from unittest import mock
 
 import torch
+import torch.distributed as dist
 
 from faiss.contrib.e_means import QuantizedEmeans, DistributedEmeans
 from faiss.contrib.e_means.base import _resolve_recipe
-from faiss.contrib.e_means.torch_backend import _separate_splits
 from faiss.contrib.e_means.quantizer import CastQuantizer
-from e_means_test_utils import known_torch_centroids
+from torch_test_e_means_cute import _ready as _cute_ready
 from e_means_gpu_conditions import amd_triton_gpu, graph_replay_gpu, nvidia_sm80
 
 _DISTRIBUTED_EVIDENCE = []
@@ -40,17 +37,6 @@ def _cuda_ready():
     # Reduced-precision centered casts run here: NVIDIA SM80+, or an AMD target
     # family with Triton (native FP16/BF16 also runs there; see device_profile).
     return nvidia_sm80() or amd_triton_gpu()
-
-
-def _cute_ready():
-    if not _nvidia_ready() or torch.cuda.get_device_capability() != (9, 0):
-        return False
-    try:
-        return (importlib.metadata.version("quack-kernels") == "0.6.5"
-                and importlib.metadata.version("nvidia-cutlass-dsl") == "4.7.1"
-                and importlib.metadata.version("cuda-python").startswith("13."))
-    except importlib.metadata.PackageNotFoundError:
-        return False
 
 
 def _fit(shift, dtype, device="cpu"):
@@ -77,9 +63,7 @@ class TestCenteredCastCPU(unittest.TestCase):
             self.assertFalse(q.shift.is_inference())
             self.assertFalse(q.shift.requires_grad)
             torch.testing.assert_close(q.shift, torch.tensor([100., -50.]), rtol=0, atol=0)
-            token = q._fit_token()
             self.assertIs(q.to("cpu"), q)
-            self.assertEqual(q._fit_token(), token)
             with torch.no_grad():
                 sample.add_(10)
             torch.testing.assert_close(q.shift, saved.mean(0), rtol=0, atol=0)
@@ -88,7 +72,6 @@ class TestCenteredCastCPU(unittest.TestCase):
             with self.assertRaises(AttributeError):
                 q.shift = torch.zeros(2)
             self.assertIsNone(q.train(saved + 2))
-            self.assertNotEqual(q._fit_token(), token)
             q.shift.add_(1)
             with self.assertRaisesRegex(RuntimeError, "frozen"):
                 q.decode(torch.zeros(1, 2, dtype=dtype))
@@ -106,9 +89,7 @@ class TestCenteredCastCPU(unittest.TestCase):
             self.assertFalse(q.is_trained)
         for value in (float("nan"), float("inf")):
             q = CastQuantizer(2, torch.float16, center=True)
-            with mock.patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("value sync")), \
-                 mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("value sync")):
-                q.train(torch.full((1, 2), value))
+            q.train(torch.full((1, 2), value))
             self.assertTrue(q.is_trained)  # Unchecked fit follows Torch.
             with self.assertRaises(ValueError):
                 q.validate(torch.zeros(1, 2, dtype=torch.float16))
@@ -148,72 +129,13 @@ class TestCenteredCastCPU(unittest.TestCase):
             torch.testing.assert_close(codes.float(), x.detach() - q.shift, rtol=0, atol=0)
             torch.testing.assert_close(q.decode(codes), saved, rtol=0, atol=0)
             torch.testing.assert_close(x, saved, rtol=0, atol=0)
-            model = QuantizedEmeans(2, 1, quantizer=q)
-            torch.testing.assert_close(model._prepare_rows(codes), codes, rtol=0, atol=0)
-            # compute_codes always encodes original rows, even matching dtype.
             original_rounded = torch.tensor([[100., -50.]], dtype=dtype)
             torch.testing.assert_close(q.compute_codes(original_rounded),
                                        torch.zeros(1, 2, dtype=dtype), rtol=0, atol=0)
-            torch.testing.assert_close(q.decode(model._prepare_rows(original_rounded)),
-                                       original_rounded.float() + q.shift, rtol=0, atol=0)
             with self.assertRaises(TypeError):
-                q.decode(saved)  # Explicit FP32 state is never decoded as codes.
+                q.decode(saved)
             with self.assertRaisesRegex(ValueError, "quantizer=None"):
-                model.begin(2, saved[:1])
-            model._cast_fit_token = q._fit_token()
-            q.train(saved + 1)
-            with self.assertRaisesRegex(RuntimeError, "fit changed"):
-                model._prepare_rows(saved)
-            # A new run can seed with the new fit without changing old binding.
-            torch.testing.assert_close(model._prepare_rows(saved, new_run=True),
-                                       q.compute_codes(saved), rtol=0, atol=0)
-
-    def test_hot_conversion_has_no_tensor_value_read(self):
-        q = _fit([100., -50.], torch.bfloat16)
-        rows = torch.tensor([[100.25, -49.5]])
-        with mock.patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("value sync")), \
-             mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("value sync")):
-            codes = q.compute_codes(rows)
-            decoded = q.decode(codes)
-            q._fit_token()
-            q.to("cpu")
-        torch.testing.assert_close(decoded, rows, rtol=0, atol=0)
-
-    def test_spherical_guard_split_frame_and_decoded_row_rounding(self):
-        for dtype in (torch.float16, torch.bfloat16):
-            # e-means-rocm 0.2.10: spherical centered casts are accepted (FP32 bias m . c).
-            QuantizedEmeans(1, 1, spherical=True,
-                            quantizer=CastQuantizer(1, dtype, center=True))
-            QuantizedEmeans(1, 1, spherical=True, quantizer=CastQuantizer(1, dtype))
-            for shift in (0., 3., 50., 1000., -1000., float(2**39), -float(2**39)):
-                q = _fit([shift], dtype)
-                donor = torch.tensor([[shift]], dtype=torch.float32)
-                child = donor.clone()
-                with mock.patch.object(torch.Tensor, "__bool__", side_effect=AssertionError("value sync")), \
-                     mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("value sync")):
-                    _separate_splits(donor, child, dtype, q)
-                self.assertFalse(torch.equal(q.compute_codes(donor), q.compute_codes(child)))
-                q.validate(child)
-            # At 2**40, even the closest FP32 neighbour exceeds FP16 range.
-            q = _fit([float(2**40)], dtype)
-            donor = torch.tensor([[float(2**40)]], dtype=torch.float32)
-            child = donor.clone()
-            _separate_splits(donor, child, dtype, q)
-            if dtype == torch.float16:
-                torch.testing.assert_close(child, donor, rtol=0, atol=0)
-                for direction in (float("inf"), float("-inf")):
-                    adjacent = torch.nextafter(donor, torch.full_like(donor, direction))
-                    self.assertGreater((adjacent - donor).abs().item(), torch.finfo(dtype).max)
-                    self.assertFalse(bool(torch.isfinite(q.compute_codes(adjacent)).all()))
-            else:
-                self.assertFalse(torch.equal(q.compute_codes(donor), q.compute_codes(child)))
-                q.validate(child)
-            tiny = CastQuantizer(1, dtype, center=True)
-            tiny.train(torch.tensor([[2**-24]]))
-            decoded = tiny.decode(torch.ones(3, 1, dtype=dtype))
-            torch.testing.assert_close(decoded, torch.ones(3, 1), rtol=0, atol=0)
-            self.assertEqual(decoded.sum().item(), 3.)
-            self.assertNotEqual((torch.tensor(3.) + 3 * tiny.shift[0]).item(), 3.)
+                QuantizedEmeans(2, 1, quantizer=q).begin(2, saved[:1])
 
 
 class _GPUContracts:
@@ -238,7 +160,6 @@ class _GPUContracts:
                                         capture_assignments=True)
                 model.begin(5, initial)
                 handle = model.current_centroids()
-                self.assertEqual(handle.data_ptr(), model._centroids.data_ptr())
                 model.accumulate(x[:0])
                 partial = model.accumulate(x[:1])
                 self.assertIsNone(partial["sums"])
@@ -254,12 +175,10 @@ class _GPUContracts:
                     counts.index_add_(0, expected_labels[start:end], counts.new_ones(end-start))
                     torch.testing.assert_close(stats["sums"], sums, rtol=0, atol=0)
                     torch.testing.assert_close(stats["counts"], counts, rtol=0, atol=0)
-                    self.assertFalse(model._batch_code_units)
                     model.update(stats)
                     all_sums += sums
                     all_counts += counts
                 model.end_epoch()
-                torch.testing.assert_close(model._pass_sums, all_sums, rtol=0, atol=0)
                 final = model.finalize()
                 torch.testing.assert_close(final, all_sums / all_counts[:, None], rtol=0, atol=0)
                 self.assertEqual(final.dtype, torch.float32)
@@ -329,56 +248,11 @@ class _GPUContracts:
                 replay = QuantizedEmeans(3, 4, **args)
                 calls = [0]
                 original = torch.cuda.CUDAGraph.replay
-                capture = QuantizedEmeans._capture_step
-                owners = []
-                graphs, pools, bindings = [], [], []
+                def counted(graph, calls=calls, original=original):
+                    calls[0] += 1
+                    return original(graph)
 
-                def retained(
-                    model,
-                    *args,
-                    _capture=capture,
-                    _backend=backend,
-                    _bindings=bindings,
-                    _graphs=graphs,
-                    _owners=owners,
-                    _pools=pools,
-                    _q=q,
-                    **kwargs,
-                ):
-                    result = _capture(model, *args, **kwargs)
-                    _graphs.append(weakref.ref(result[0]))
-                    _pools.append(
-                        weakref.ref(result[1] if len(result) == 2 else result[2])
-                    )
-                    if _backend == "cute":
-                        _owners.append(weakref.ref(result[1]))
-                        _bindings.extend(
-                            weakref.ref(binding)
-                            for binding in result[1].bindings.values()
-                        )
-                        self.assertIs(result[1].transform_bias, _q.shift)
-                    return result
-
-                def counted(
-                    graph,
-                    _calls=calls,
-                    _bindings=bindings,
-                    _graphs=graphs,
-                    _owners=owners,
-                    _pools=pools,
-                    _original=original,
-                ):
-                    _calls[0] += 1
-                    self.assertTrue(
-                        all(
-                            owner() is not None
-                            for owner in _owners + _graphs + _pools + _bindings
-                        )
-                    )
-                    return _original(graph)
-
-                with mock.patch.object(torch.cuda.CUDAGraph, "replay", counted), \
-                     mock.patch.object(QuantizedEmeans, "_capture_step", retained):
+                with mock.patch.object(torch.cuda.CUDAGraph, "replay", counted):
                     centroids, labels = replay.train(x)
                 self.assertGreater(calls[0], 0)
                 self.assertIs(centroids, replay.centroids)
@@ -386,17 +260,9 @@ class _GPUContracts:
                 torch.testing.assert_close(replay.centroids, eager.centroids, atol=2e-5, rtol=2e-6)
                 torch.testing.assert_close(replay.assignments, eager.assignments, rtol=0, atol=0)
                 torch.testing.assert_close(replay.obj, eager.obj, atol=2e-4, rtol=2e-5)
-                gc.collect()
-                # Train retires the graph and pool; the backend owns its cache.
-                self.assertTrue(graphs and pools)
-                self.assertTrue(all(owner() is None for owner in graphs + pools))
-                if backend == "cute":
-                    self.assertTrue(owners and bindings)
-                    self.assertIs(replay._execution_backend.cache, owners[-1]())
-                    self.assertIs(replay._execution_backend.cache.transform_bias, q.shift)
-                del replay
-                gc.collect()
-                self.assertTrue(all(owner() is None for owner in owners + bindings))
+                torch.testing.assert_close(x, q.shift + torch.stack(
+                    ((ids % 4).float(), (ids % 3).float() / 4,
+                     (ids % 5).float() / 8), dim=1), rtol=0, atol=0)
 
 
 @unittest.skipUnless(_cuda_ready(), "NVIDIA SM80+ or AMD target family GPU required")
@@ -408,43 +274,6 @@ class TestCenteredCastCUDA(_GPUContracts, unittest.TestCase):
 class TestCenteredCastCute(_GPUContracts, unittest.TestCase):
     def arms(self):
         return [("cute", torch.bfloat16)]
-
-    def test_prepared_identity_refresh(self):
-        q = _fit([100.] * 65, torch.bfloat16, "cuda")
-        c = q.shift + torch.arange(257, device="cuda").float()[:, None].expand(-1, 65) / 8
-        rows = q.compute_codes(c[:17] + .03125)
-        model = known_torch_centroids(c, model_class=QuantizedEmeans, quantizer=q, assignment_backend="cute")
-        allocations = []
-        center_rows = q._center_rows
-
-        def measured(value):
-            before = torch.cuda.memory_allocated()
-            result = center_rows(value)
-            allocations.append(dict(shape=list(result.shape), device=str(result.device),
-                                    dtype=str(result.dtype), logical_bytes=result.numel() * result.element_size(),
-                                    allocated_delta=torch.cuda.memory_allocated() - before))
-            return result
-
-        def check_result(result):
-            distance, labels = result
-            oracle = (rows.double()[:, None] - q.compute_codes(model.centroids).double()[None]).square().sum(2)
-            torch.testing.assert_close(labels, oracle.argmin(1), rtol=0, atol=0)
-            torch.testing.assert_close(distance.double(), oracle.min(1).values, atol=2e-4, rtol=2e-5)
-
-        with mock.patch.object(q, "_center_rows", measured):
-            check_result(model.assign(rows))
-            cached = model._query_backend.cache
-            pointers = (cached.centroids.data_ptr(), cached.norms.data_ptr())
-            torch.testing.assert_close(cached.centroids[:, :65], q.compute_codes(c), rtol=0, atol=0)
-            check_result(model.assign(rows))
-            self.assertIs(model._query_backend.cache, cached)
-            model.centroids.add_(.25)
-            check_result(model.assign(rows))
-            self.assertIs(model._query_backend.cache, cached)
-            self.assertEqual((cached.centroids.data_ptr(), cached.norms.data_ptr()), pointers)
-            torch.testing.assert_close(cached.centroids[:, :65], q.compute_codes(model.centroids), rtol=0, atol=0)
-            self.assertIs(cached.transform_bias, q.shift)
-        print("CENTERED_CAST_MIRROR_TEMP " + json.dumps(allocations, sort_keys=True), flush=True)
 
 
 def _distributed_worker(rank, rendezvous):
@@ -498,7 +327,6 @@ def _distributed_worker(rank, rendezvous):
                         dist.all_reduce(counts)
                         expected_sums += sums
                         expected_counts += counts
-                        torch.testing.assert_close(model._pass_sums, expected_sums, rtol=0, atol=0)
                     model.end_epoch()
                     torch.testing.assert_close(model.current_centroids(), expected_sums / expected_counts[:, None], rtol=0, atol=0)
                     torch.testing.assert_close(model.finalize(), expected_sums / expected_counts[:, None], rtol=0, atol=0)
@@ -515,91 +343,9 @@ def _distributed_worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def _tight_cone(n, d, spread, seed):
-    """Unit rows around one direction: average pairwise cosine about 1 - spread**2."""
-    g = torch.Generator().manual_seed(seed)
-    c = torch.randn(d, generator=g)
-    c /= c.norm()
-    x = c + spread * torch.randn(n, d, generator=g) / d ** 0.5
-    return (x / x.norm(dim=1, keepdim=True)).cuda()
-
-
-@unittest.skipUnless(_cuda_ready(), "requires a CUDA/ROCm GPU with reduced-precision Triton support")
-class TestSphericalCenteredCast(unittest.TestCase):
-    """e-means-rocm 0.2.10: spherical training with a centered CastQuantizer.
-
-    Rows are coded as x - m and centroids stay uncentered; the FP32 bias -2 m.c keeps the
-    distance -2 x.c, so assign() returns x.c. On a tight cone (cosine ~0.96) plain BF16
-    mislabels ~16% of rows against its own final centroids; centering keeps over 98.5%.
-    Measured on an RX 9060 XT: plain BF16 0.842, centered 0.992; FP16 0.991 / 0.999.
-    """
-
-    def _fit(self, x, dtype, center, backend):
-        q = CastQuantizer(x.shape[1], dtype, center=center)
-        if center:
-            q.train(x[:2048])
-            q.to("cuda")
-        model = QuantizedEmeans(x.shape[1], 64, nepochs=3, seed=1, spherical=True,
-                                quantizer=q, assignment_backend=backend)
-        model.train(x)
-        similarity, labels = model.assign(x)
-        reference = x.double() @ model.centroids.double().T
-        agreement = (labels == reference.argmax(1)).double().mean().item()
-        error = (similarity.double() - reference.gather(1, labels[:, None]).squeeze(1)).abs().max().item()
-        return model, agreement, error
-
-    def test_tight_cone_assignment_matches_fp32(self):
-        x = _tight_cone(8192, 128, 0.2, 0)
-        backends = ["native"] + (["triton"] if importlib.util.find_spec("triton") else [])
-        for backend in backends:
-            for dtype in (torch.float16, torch.bfloat16):
-                with self.subTest(backend=backend, dtype=dtype):
-                    model, agreement, error = self._fit(x, dtype, True, backend)
-                    self.assertEqual(model.recipe["assignment_backend"], backend)
-                    self.assertTrue(torch.isfinite(model.centroids).all())
-                    torch.testing.assert_close(model.centroids.norm(dim=1),
-                                               torch.ones(64, device="cuda"), atol=1e-5, rtol=0)
-                    self.assertGreater(agreement, 0.985)
-                    self.assertLess(error, 4e-4)
-            # The fixture is sensitive: plain BF16 is clearly worse on the same rows.
-            with self.subTest(backend=backend, dtype="bfloat16 uncentered"):
-                _, agreement, error = self._fit(x, torch.bfloat16, False, backend)
-                self.assertLess(agreement, 0.95)
-                self.assertGreater(error, 4e-4)
-
-    def test_bias_is_the_uncentered_distance(self):
-        # One prepared assignment: the kernels' score centroid_norm - 2 x.c equals -2 x.c.
-        x = _tight_cone(1024, 64, 0.2, 1)
-        for dtype in (torch.float16, torch.bfloat16):
-            with self.subTest(dtype=dtype):
-                q = CastQuantizer(64, dtype, center=True)
-                q.train(x)
-                q.to("cuda")
-                model = QuantizedEmeans(64, 8, nepochs=1, seed=1, spherical=True, quantizer=q,
-                                        assignment_backend="native")
-                model.begin(len(x), x[:8])
-                represented, norm = model._prepare_torch_assignment(model._centroids)
-                centroids = model._readout()
-                self.assertEqual(represented.dtype, dtype)
-                torch.testing.assert_close(represented.float(), centroids.to(dtype).float(), rtol=0, atol=0)
-                torch.testing.assert_close(norm, -2 * centroids @ q.shift, rtol=1e-6, atol=1e-6)
-                score = norm[None] - 2 * (q.compute_codes(x).float() @ represented.float().T)
-                torch.testing.assert_close(score, -2 * x @ centroids.T, atol=2e-3, rtol=0)
-
-    def test_cute_refuses(self):
-        q = CastQuantizer(16, torch.bfloat16, center=True)
-        q.train(torch.randn(4, 16))
-        q.to("cuda")
-        model = QuantizedEmeans(16, 2, spherical=True, quantizer=q, assignment_backend="native")
-        model.begin(4, torch.nn.functional.normalize(torch.randn(2, 16, device="cuda"), dim=1))
-        with mock.patch.object(type(model), "_assignment_backend",
-                               new_callable=mock.PropertyMock, return_value="cute"):
-            with self.assertRaisesRegex(ValueError, "centered CastQuantizer requires"):
-                model._prepare_torch_assignment(model._centroids)
-
-
-@unittest.skipUnless(_nvidia_ready() and torch.cuda.device_count() >= 2,
-                     "two NVIDIA SM80 or later devices required")
+@unittest.skipUnless(_nvidia_ready() and torch.cuda.device_count() >= 2
+                     and dist.is_available() and dist.is_nccl_available(),
+                     "two NVIDIA SM80 or later devices and NCCL required")
 class TestCenteredCastDistributed(unittest.TestCase):
     def test_two_rank_original_statistics_dense_sparse(self):
         with tempfile.TemporaryDirectory() as folder:

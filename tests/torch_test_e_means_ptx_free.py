@@ -69,6 +69,12 @@ def _on_div_rn(lines, line):
     return line is not None and line > 0 and "div_rn" in lines[line - 1]
 
 
+def _on_wide_division(lines, line):
+    # The FP64 "/" of the WIDE branch expands to an FMA-based IEEE sequence on AMD.
+    return line is not None and line > 0 and ("(exact_step / " in lines[line - 1]
+                                              or "(raw_value / " in lines[line - 1])
+
+
 def _on_axis_step(lines, line):
     # FP64 "/" and tl.sqrt expand to FMA-based IEEE sequences on AMD; nothing else may fuse.
     return line is not None and line > 0 and "step = tl.sqrt(" in lines[line - 1]
@@ -77,8 +83,11 @@ def _on_axis_step(lines, line):
 EMA_SIG = dict(sums=P, counts="*i64", centroids=P, usage=P, k=I32, d=I32,
                sum_stride="i64", count_stride="i64", alpha=P, decay=P)
 EMA_CASES = {
-    "decay, device scalars": dict(DECAY=True, BLOCK_K=16, BLOCK_D=128, SCALARS=True),
-    "replace usage, device scalars": dict(DECAY=False, BLOCK_K=16, BLOCK_D=128, SCALARS=True),
+    "decay, device scalars": dict(DECAY=True, BLOCK_K=16, BLOCK_D=128, SCALARS=True, WIDE=False),
+    "replace usage, device scalars": dict(DECAY=False, BLOCK_K=16, BLOCK_D=128, SCALARS=True, WIDE=False),
+    # Batches above 2**24 rows: FP64 masses and means.
+    "decay, wide": dict(DECAY=True, BLOCK_K=16, BLOCK_D=128, SCALARS=True, WIDE=True),
+    "replace usage, wide": dict(DECAY=False, BLOCK_K=16, BLOCK_D=128, SCALARS=True, WIDE=True),
 }
 EMA_SIG_HOST = dict(EMA_SIG, alpha=F32, decay=F32)
 SPLIT_SIG = dict(centroids=P, usage=P, source="*i64", target="*i64", axes=P, norm="*fp64", d=I32,
@@ -129,7 +138,8 @@ class PtxFreeKernelsTest(unittest.TestCase):
                     hits = _fused_lines(kernel.asm["amdgcn"])
                     self.assertTrue(hits, "expected FMA-family instructions from div_rn")
                     for line, count in hits.items():
-                        self.assertTrue(_on_div_rn(lines, line),
+                        self.assertTrue(_on_div_rn(lines, line)
+                                        or constexprs["WIDE"] and _on_wide_division(lines, line),
                                         "%d fused op(s) on line %d: %s"
                                         % (count, line, lines[line - 1].strip() if line > 0
                                            else "<outside triton_assignment.py>"))
@@ -186,7 +196,7 @@ class PtxFreeKernelsTest(unittest.TestCase):
                     self.assertGreater(len(kernel.asm.get("hsaco", b"")), 0)
 
     def test_nvidia_sm90_emits_rn_instructions(self):
-        constexprs = dict(DECAY=True, BLOCK_K=2, BLOCK_D=1024, SCALARS=False)
+        constexprs = dict(DECAY=True, BLOCK_K=2, BLOCK_D=1024, SCALARS=False, WIDE=False)
         sig = dict(EMA_SIG_HOST, **{name: "constexpr" for name in constexprs})
         kernel = triton.compile(
             ASTSource(fn=ta._ema_update_kernel, signature=sig, constexprs=constexprs),
