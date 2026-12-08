@@ -4,7 +4,11 @@ AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob
 faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
-> **Status: v0.2.14 released (tag `e-means-rocm-v0.2.14`) for RX 9000 (gfx1200), installable with
+E-means needs only a few passes over the data. On four sets of real text embeddings (18k to 900k rows), `Emeans` with 3 passes had a
+0.55% to 1.27% lower held-out loss than faiss's k-means with 25 iterations (medians of 3 or 5 seeds, one k-means run at 900k rows;
+[table and method](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means)).
+
+> **Status: v0.2.15 released (tag `e-means-rocm-v0.2.15`) for RX 9000 (gfx1200), installable with
 > `pip install emeans-rocm`; synced with upstream faiss v1.16.1. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
@@ -267,9 +271,9 @@ Supported data per GPU and the converters are in the kernel table of the
 - **Several GPUs** (`DistributedEmeans`, `DistributedEmeansBalanced`, sharded centroids) are expected to work on AMD but are
   untested until v0.5; their tests stay skipped on ROCm.
 - **Balanced e-means is experimental on AMD GPUs** (`EmeansBalanced`, new in faiss v1.16.1). It trains
-  on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. v0.2.13
+  on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data and (v0.2.15) real text embeddings. v0.2.13
   stops there with an `OutOfResources` error at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters, when the capacity cap is on (the default);
-  this is fixed in v0.2.14. In v0.2.14 and earlier, runs may differ from one to the next (see the reproducibility entry below). Real data and other cards are untested. Details:
+  this is fixed in v0.2.14. In v0.2.14 and earlier, runs may differ from one to the next (see the reproducibility entry below). Other cards are untested. Details:
   the Balanced e-means section of the [e-means README](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means).
   On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer.
 - **Fast kernel launch is verified on ROCm with Triton 3.8.x and 3.9.x only** (v0.2.9; 3.9 since
@@ -308,7 +312,7 @@ Supported data per GPU and the converters are in the kernel table of the
   codes exactly and decodes once per batch, so INT8 repeats bit for bit too, and since v0.2.8
   FP8 code units are summed from label-sorted rows instead of with atomics. Revival off,
   d < 128 and d > 4,096 are not measured.
-  Balanced e-means (`EmeansBalanced`) differs: after v0.2.14, on the four AMD families, its batch sums always come from
+  Balanced e-means (`EmeansBalanced`) differs: since v0.2.15, on the four AMD families, its batch sums always come from
   label-sorted rows, with the Triton and PyTorch backends, at any d and for batches up to 2^24 rows,
   and its distances are added in a fixed order.
   `torch.use_deterministic_algorithms(True)` makes runs identical on every path measured,
@@ -395,7 +399,7 @@ GitHub Actions has no GPU, so CI runs the GPU-free part of the suite; GPU runs s
 
 ## Releases
 
-The latest release is v0.2.14: it fixes a crash of balanced e-means on RX 9000 GPUs, and `memory_estimate` covers `EmeansBalanced`. Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
+The latest release is v0.2.15: balanced e-means repeats bit for bit in every case tested on an RX 9060 XT and is tested on real embeddings. Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
 
 ## Roadmap
 

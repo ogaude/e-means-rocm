@@ -546,7 +546,7 @@ Which implementation your run will use (CuTe, Triton, PyTorch) is automatically 
   codes exactly and decodes once per batch, so INT8 repeats bit for bit too, and since v0.2.8
   FP8 code units are summed from label-sorted rows instead of with atomics. Revival off,
   d < 128 and d > 4,096 are not measured.
-  Balanced e-means (`EmeansBalanced`) differs: after v0.2.14, on the four AMD families, its batch sums always come from
+  Balanced e-means (`EmeansBalanced`) differs: since v0.2.15, on the four AMD families, its batch sums always come from
   label-sorted rows, with the Triton and PyTorch backends, at any d and for batches up to 2^24 rows,
   and its distances are added in a fixed order.
   For identical runs on every path, call `torch.use_deterministic_algorithms(True)`.
@@ -761,14 +761,34 @@ print(em.bias.shape)                        # one bias per cluster
 
 On a GPU, balanced training needs Triton, also with `assignment_backend="native"`. It accepts FP32 data (converted to BF16), FP16 and BF16, and refuses other types. The NumPy and CPU PyTorch classes have no such requirement.
 
-**Experimental on AMD GPUs.** `EmeansBalanced` was checked on one card, an RX 9060 XT (RX 9000 family), with synthetic data only:
+**Experimental on AMD GPUs.** `EmeansBalanced` was checked on one card, an RX 9060 XT (RX 9000 family), with synthetic data and text embeddings:
 
 - It trains with FP32 (converted to BF16), FP16 and BF16 data, on the Triton and PyTorch assignment backends.
-- Over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
-- After v0.2.14, runs repeat bit for bit (centroids, labels, bias and `obj`): one result in 10 runs in each of 32 cases, at d = 64 to 9,000 and batches of 512 to 65,536 rows, with FP16 and BF16 data, on the Triton and PyTorch backends. Batches above 2^24 rows use FP64 sums in no fixed order. In v0.2.14, the same runs differed every time in 30 of the 32 cases; BF16 at d = 128 and 768 on Triton repeated. `torch.use_deterministic_algorithms(True)` made the FP16 and BF16 runs tested at d up to 768 repeat there.
+- On real text embeddings (v0.2.15) it matches `NumpyEmeansBalanced`: the same rows, seeds and default settings (25 passes), 5 seeds per row of the table and 3 at 900k (3 at 300k too for the `Emeans` column). The 18k rows are bge-small-en-v1.5 embeddings of book passages, about a fifth of which overlap another one, so its held-out rows are not independent of the training rows; the others are Cohere embeddings of Wikipedia. The loss is the mean squared distance on held-out rows (1,908 at 18k, 50,000 elsewhere) with the balanced labels, against the CPU class: the median of the seeds, then the range over single seeds. GPU loss and time are those of FP32 data (converted to BF16).
+
+  | Data | Clusters | Loss, GPU against CPU | Largest cluster / average, CPU and GPU | Largest cluster of `Emeans` (not balanced, default 5 passes) | Training time, CPU and GPU |
+  |---|---|---|---|---|---|
+  | Books 18k × 384 | 180 | -0.03% (-0.07% to +0.02%) | 1.04 and 1.04 | 1.90 | 10.3 s and 0.75 s |
+  | Cohere 100k × 768 | 1,000 | +0.01% (-0.04% to +0.03%) | 1.07 and 1.06 | 3.57 | 31 s and 0.97 s |
+  | Cohere 300k × 768 | 1,000 | +0.01% (-0.03% to +0.02%) | 1.04 and 1.04 | 3.49 | 48 s and 0.78 s |
+  | Cohere 900k × 768 | 4,000 | +0.01% (-0.01% to +0.03%) | 1.05 and 1.06 | 5.56 | 520 s and 3.3 s |
+
+  FP16 data and the PyTorch backend are within 0.13% of the CPU class for every seed and within 0.05% for the median, with the same balance. Five runs with one seed gave one result in all 12 GPU cases. On held-out rows the clusters are less even for both classes (largest 1.5 to 2.2 times the average, medians of the seeds). Times are medians on an RX 9060 XT and a 10-thread CPU; the first GPU fit took 2 to 5 s.
+- `Emeans` needs few passes, balanced training uses more. Loss on the same held-out rows with nearest-centroid labels, against faiss's k-means with 25 iterations (`faiss.Kmeans` on the CPU, all training rows, its default initialization); medians of 5 seeds for Books and Cohere 100k and 3 for the others, 1 for k-means at 900k. Negative is better:
+
+  | Data | `Emeans`, 3 passes | `Emeans`, 5 passes (default) | `Emeans`, 25 passes | `EmeansBalanced`, 5 passes | `EmeansBalanced`, 25 passes (default) |
+  |---|---|---|---|---|---|
+  | Books 18k × 384 | -0.55% | -0.73% | -0.75% | -0.29% | -0.81% |
+  | Cohere 100k × 768 | -1.27% | -1.37% | -1.49% | -0.83% | -1.37% |
+  | Cohere 300k × 768 | -0.71% | -0.83% | -0.86% | -0.34% | -0.61% |
+  | Cohere 900k × 768 | -0.89% | -1.00% | -1.07% | +0.10% | -0.35% |
+
+  With fewer passes the balanced clusters are also less even: the largest is 1.10 to 1.20 times the average with 5 passes and 1.04 to 1.06 with 25.
+- On synthetic data, over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
+- Since v0.2.15, runs repeat bit for bit (centroids, labels, bias and `obj`) in every case tested: one result in 10 runs in each of 32 cases, at d = 64 to 9,000 and batches of 512 to 65,536 rows, with FP16 and BF16 data, on the Triton and PyTorch backends. Batches above 2^24 rows use FP64 sums in no fixed order. In v0.2.14, the same runs differed every time in 30 of the 32 cases; BF16 at d = 128 and 768 on Triton repeated. With `torch.use_deterministic_algorithms(True)`, FP16 runs on both backends and BF16 runs on the PyTorch one repeated before v0.2.15 too, on easier data at d up to 768.
 - Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
 - `memory_estimate` covers it, except with graph replay (see above).
-- Real data, other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
+- Other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
 
 On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer; with an older version it raises an error that says so.
 
