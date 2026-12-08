@@ -105,8 +105,8 @@ emeans-core does not expose, such as tensors already on the GPU or your own trai
 "Compile-checked" means that every kernel configuration the launcher can pick for that target
 compiles within its shared-memory (LDS) budget, checked by GPU-free tests
 (`torch_test_e_means_launch_config.py`, `torch_test_e_means_int8_compile.py`), and is selected
-automatically, but has not been run. Of the balanced e-means kernels, only the capacity cap's search is part of these checks; whether the
-others fit the LDS of the families other than RDNA 4 is unchecked. The compile-checked families use the NVIDIA-fitted tile settings, except that INT8
+automatically, but has not been run. The balanced e-means kernels are part of these checks
+(v0.2.14: only the capacity cap's search), except three that only the NVIDIA CuTe backend launches. The compile-checked families use the NVIDIA-fitted tile settings, except that INT8
 gets a pipeline depth that fits the family's LDS, gfx950 a 64-row tile and one split-K stage,
 and the balanced capacity cap's search 64 × 64 tiles with one stage up to d = 256 on every AMD family
 (see Known limitations). Sibling chips

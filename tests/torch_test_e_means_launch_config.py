@@ -11,6 +11,7 @@
 #   * rule boundaries: INT8 small-batch rows and widths, the split-K row-block cap;
 #   * the Triton fallback of the AMD arch lookup.
 
+import inspect
 import itertools
 import unittest
 from types import SimpleNamespace
@@ -83,6 +84,53 @@ def _second_args(pointers, second, label, fp8, defer=None):
     return sig, cx
 
 
+# Parameter types of the balanced bookkeeping kernels, by name: each name has one type at every
+# launch site in balanced_triton.py, except those that BALANCED_CASES overrides.
+BALANCED_TYPES = dict(
+    {name: "*i64" for name in ("codes", "cap_ptr", "packed", "keys", "sorted_keys", "order", "stats",
+                               "step_ptr", "moved_total", "index")},
+    **{name: "*i32" for name in ("counts", "seglen", "local", "starts", "ends", "members", "own", "held",
+                                 "flags", "positions", "counter", "count_ptr", "total_ptr", "second_l")},
+    **{name: "*fp32" for name in ("dist", "second_d", "row_norm", "margin", "score", "key_values", "bias",
+                                  "shift_ptr", "lam", "mu", "distance", "distance_next", "scale_ptr", "norms")},
+    **{name: "*fp64" for name in ("batch_sum", "epoch_sum")},
+    **{name: "i32" for name in ("n", "d", "k", "column", "begin", "max_rows", "counts_stride", "logical_n")},
+    **{name: "fp32" for name in ("inv_n", "u", "share", "rate", "lower_factor", "upper_factor")},
+    arrived="*i8", x_stride="i64")
+# CuTe searches only (buckets of evicted rows), never launched on AMD.
+BALANCED_CUTE_ONLY = {"_compact_kernel", "_bucket_apply_kernel", "_held_add_kernel"}
+
+
+def _balanced_cases():
+    """(kernel name, constexprs, type overrides) as balanced_triton launches them on AMD."""
+    block = dict(BLOCK=1024)
+    rank = dict(BLOCK_I=64, BLOCK_J=64)
+    for source, out in (("fp32", "bf16"), ("bf16", "bf16"), ("fp16", "fp16")):
+        for block_d in (16, 32, 64, 128):
+            yield ("_gather_rows_kernel", dict(BLOCK_M=32, BLOCK_D=block_d, GATHER=True),
+                   dict(x="*" + source, out="*" + out))
+            yield ("_gather_rows_kernel", dict(BLOCK_M=32, BLOCK_D=block_d, GATHER=False),
+                   dict(x="*" + source, out="*fp32", index="*fp32"))
+    yield "_first_count_kernel", block, {}
+    for arrivals in (False, True):
+        yield "_group_kernel", dict(block, ARRIVALS=arrivals), {}
+        yield "_place_kernel", dict(block, ARRIVALS=arrivals), {}
+        yield "_sorted_keys_kernel", dict(block, ROUND=arrivals), {}
+    for lazy in (False, True):
+        second = dict(second_l="*i64" if lazy else "*i32")  # lazy passes the codes
+        yield "_first_rank_kernel", dict(rank, LAZY=lazy), second
+        yield "_sorted_first_kernel", dict(block, LAZY=lazy), second
+    yield "_lazy_apply_kernel", block, {}
+    yield "_round_rank_kernel", dict(rank, FLAGS=False), {}
+    yield "_sorted_round_kernel", dict(block, FLAGS=False), {}
+    yield "_round_apply_kernel", dict(block, ADD_HELD=True), {}
+    for count, counts in itertools.product((False, True), ("*fp32", "*i64")):
+        yield "_batch_distance_kernel", dict(block, COUNT=count, EPOCH=False), dict(counts=counts)
+    for first, (wide, counts) in itertools.product(
+            (False, True), ((False, "*fp32"), (True, "*fp64"), (True, "*i64"))):
+        yield "_band_kernel", dict(block, FIRST=first, WIDE=wide), dict(counts=counts)
+
+
 def _kinds(family):
     kinds = ["fp32", "bf16"]
     if dp._FAMILIES[family]["native_fp8"]:
@@ -132,6 +180,43 @@ class LdsBudgetTest(unittest.TestCase):
             with self.subTest(arch=arch, d=d, k=k, exclude=exclude, dtype=dtype):
                 kernel = _compile(bt._masked_assign_kernel, types, cx, arch, warps, stages)
                 self.assertLessEqual(kernel.metadata.shared, dp.profile_for_arch(arch).lds_bytes)
+
+    def test_balanced_bookkeeping_kernels_fit(self):
+        cases = list(_balanced_cases())
+        # A kernel that an upstream sync adds has to be listed here.
+        defined = {name for name in vars(bt) if name.endswith("_kernel")}
+        self.assertEqual(defined, {name for name, _, _ in cases} | BALANCED_CUTE_ONLY
+                         | {"_masked_assign_kernel"})
+        for arch, (name, cx, types) in itertools.product(ARCHS.values(), cases):
+            fn = getattr(bt, name)
+            names = list(inspect.signature(fn.fn).parameters)
+            sig = {p: "constexpr" if p in cx else types.get(p) or BALANCED_TYPES[p] for p in names}
+            with self.subTest(arch=arch, kernel=name, **cx):
+                # The launches leave warps (but for 4, the default) and stages to Triton's defaults.
+                kernel = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=cx), target=_target(arch),
+                                        options=dict(enable_fp_fusion=True))
+                self.assertLessEqual(kernel.metadata.shared, dp.profile_for_arch(arch).lds_bytes)
+
+    def test_balanced_sums_and_update_fit(self):
+        # Shared kernels as balanced training launches them: FP16 sums, and the EMA with device
+        # rates (FP64 statistics above 2**24 rows a batch).
+        for arch in ARCHS.values():
+            budget = dp.profile_for_arch(arch).lds_bytes
+            for d in (8, 128, 4096):
+                cx = dict(d=d, SHIFT=False, BLOCK=512)
+                sig = dict(rows="*fp16", labels="*i64", stats="*fp32", n="i32", row_stride="i64",
+                           label_stride="i64", stats_stride="i64")
+                with self.subTest(arch=arch, kernel="byte_stats", d=d):
+                    kernel = _compile(ta._byte_stats_kernel, sig, cx, arch, 4, 2)
+                    self.assertLessEqual(kernel.metadata.shared, budget)
+            for wide, block_d in itertools.product((False, True), (8, 128, 1024)):
+                stats = "*fp64" if wide else "*fp32"
+                sig = dict(sums=stats, counts=stats, centroids="*fp32", usage="*fp32", k="i32", d="i32",
+                           sum_stride="i64", count_stride="i64", alpha="*fp32", decay="*fp32")
+                cx = dict(DECAY=True, SCALARS=True, WIDE=wide, BLOCK_K=2048 // block_d, BLOCK_D=block_d)
+                with self.subTest(arch=arch, kernel="ema_update", wide=wide, block_d=block_d):
+                    kernel = _compile(ta._ema_update_kernel, sig, cx, arch, 4, 2)
+                    self.assertLessEqual(kernel.metadata.shared, budget)
 
     def test_balanced_masked_search_is_unchanged_on_nvidia(self):
         self.assertEqual(bt._search_geometry(4096, 256), (True, 256, 128, 8, 128, 4, 2))
