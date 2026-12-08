@@ -299,7 +299,8 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
   ask before the data is on the GPU; fitting it is not counted. The estimate includes the data itself
   (`include_input=False` leaves it out) and BLAS workspaces measured on ROCm, and adds a 25% margin.
   On an RX 9060 XT it was never below the measured peak in 578 runs (150 of them with settings drawn at random),
-  median 1.21× and 1.01× to 2.96×. It is loosest with many centroids, small batches and captured labels, probably
+  median 1.21× and 1.01× to 2.96× (measured before v0.2.14, which raises the estimate for some 16-bit settings with `unused_threshold=0`:
+  one FP16 run in deterministic mode had been at 0.88×). For FP16 data, ask with the `torch.use_deterministic_algorithms` setting you train with. It is loosest with many centroids, small batches and captured labels, probably
   because few centroids move. It bounds allocated memory, and PyTorch reserves more: with its
   allocator capped at the estimate 138 of 158 settings trained, and all did with 25% more (the `0.8` above). Graph
   replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm) and CuTe's row workspaces are not
@@ -308,8 +309,7 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
 - `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 260 runs,
   200 of them with settings drawn at random, median 1.18× and 1.01× to 2.11×. With the allocator capped at the estimate 81 of 100
   settings trained, and all did with 25% more. With graph replay (the default on NVIDIA, opt-in on ROCm) it raises a `ValueError`:
-  the peak reached 2.6× the estimate there, so pass `cuda_graphs=False` to get one. For FP16 data, ask with the
-  `torch.use_deterministic_algorithms` setting you train with, because it changes how batch sums are made.
+  the peak reached 2.6× the estimate there, so pass `cuda_graphs=False` to get one.
 
 
 ### Data too big for memory
@@ -765,7 +765,7 @@ On a GPU, balanced training needs Triton, also with `assignment_backend="native"
 - BF16 runs repeated bit for bit. FP16 runs at 200k × 128 did not, unless `torch.use_deterministic_algorithms(True)` was set.
 - Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
 - `memory_estimate` covers it, except with graph replay (see above).
-- Real data, other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles of the capacity cap's search, which did not fit AMD GPUs' shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
+- Real data, other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
 
 On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer; with an older version it raises an error that says so.
 

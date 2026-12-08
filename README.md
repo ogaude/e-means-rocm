@@ -107,7 +107,8 @@ compiles within its shared-memory (LDS) budget, checked by GPU-free tests
 (`torch_test_e_means_launch_config.py`, `torch_test_e_means_int8_compile.py`), and is selected
 automatically, but has not been run. Of the balanced e-means kernels, only the capacity cap's search is part of these checks; whether the
 others fit the LDS of the families other than RDNA 4 is unchecked. The compile-checked families use the NVIDIA-fitted tile settings, except that INT8
-gets a pipeline depth that fits the family's LDS, and gfx950 a 64-row tile and one split-K stage
+gets a pipeline depth that fits the family's LDS, gfx950 a 64-row tile and one split-K stage,
+and the balanced capacity cap's search 64 × 64 tiles with one stage up to d = 256 on every AMD family
 (see Known limitations). Sibling chips
 (gfx1101, gfx1201, ...) are matched by family. Other AMD GPUs fall back to native FP32 through
 PyTorch, which upstream already supports.
@@ -267,7 +268,7 @@ Supported data per GPU and the converters are in the kernel table of the
   untested until v0.5; their tests stay skipped on ROCm.
 - **Balanced e-means is experimental on AMD GPUs** (`EmeansBalanced`, new in faiss v1.16.1). It trains
   on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. v0.2.13
-  stops with an `OutOfResources` error at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters, when the capacity cap is on (the default);
+  stops there with an `OutOfResources` error at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters, when the capacity cap is on (the default);
   this is fixed in v0.2.14. FP16 runs may differ from run to run, and real data and other cards are untested. Details:
   the Balanced e-means section of the [e-means README](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means).
   On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer.
@@ -391,7 +392,7 @@ GitHub Actions has no GPU, so CI runs the GPU-free part of the suite; GPU runs s
 
 ## Releases
 
-The latest release is v0.2.14: it fixes a crash of balanced e-means on AMD GPUs, and `memory_estimate` covers `EmeansBalanced`. Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
+The latest release is v0.2.14: it fixes a crash of balanced e-means on RX 9000 GPUs, and `memory_estimate` covers `EmeansBalanced`. Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
 
 ## Roadmap
 

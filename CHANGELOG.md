@@ -12,12 +12,13 @@ on an RX 9060 XT, on random FP32 data converted to each format (INT8 and FP8 enc
 
 Tag `e-means-rocm-v0.2.14`.
 
-**Summary:** Fixes a crash of `EmeansBalanced` on AMD GPUs at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters; `memory_estimate` covers `EmeansBalanced`; results are unchanged in every configuration compared with v0.2.13.
+**Summary:** Fixes a crash of `EmeansBalanced` on RX 9000 GPUs at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters; `memory_estimate` covers `EmeansBalanced`; results are unchanged in every configuration compared with v0.2.13.
 
 *Fixed.* With the capacity cap on (the default), balanced training in v0.2.13 stopped with Triton's `OutOfResources` error
 (67,584 or 133,120 bytes of shared memory needed, 65,536 available) at the sizes above, with every assignment backend. The cause is the
 search that gives the rows evicted from over-full clusters a new cluster: its 128 × 128 tiles with two pipeline stages were chosen
-upstream on an H100 and do not fit AMD GPUs' 64 KiB. On AMD it now uses 64 × 64 tiles with one stage up to d = 256, which need
+upstream on an H100 and need more than the 64 KiB available on RX 9000. By compilation, RX 7000 (gfx1100) is over at the same sizes, gfx950 also at
+d = 33 to 64 with up to 128 clusters and at d = 65 to 128 with any number, and gfx942 just fits. On AMD it now uses 64 × 64 tiles with one stage up to d = 256, which need
 at most 32 KiB; NVIDIA settings are unchanged, and a test pins them. `cap_mode=None`, which turns the cap off, avoids the error in v0.2.13.
 
 `memory_estimate` was also below the peak for `Emeans` with FP16 rows, `unused_threshold=0` and
@@ -44,13 +45,13 @@ d = 32 with 64 clusters. The existing classes' 12 training hashes equal v0.2.13'
 more. In deterministic mode, FP16 was checked in four more runs (three balanced, one `Emeans`): 1.14× to 1.23×.
 
 Tests on gfx1200 with faiss-cpu 1.16.1: 292 passed and 32 skipped, 294 and 30 with graph replay, 292 and 32 on Triton 3.9 with every fast launch
-checked, and 199 and 125 with the GPU hidden. A new test compiles the changed search for four AMD targets (gfx942, gfx950, gfx1100, gfx1200) within their shared memory.
+checked, and 199 and 125 with the GPU hidden. A new test compiles the changed search, with BF16 and FP16 rows, for four AMD targets (gfx942, gfx950, gfx1100, gfx1200) within their shared memory.
 
 *Hypotheses.* None beyond those of v0.2.13: why balanced FP16 runs differ from run to run is still open.
 
 *Issues.* Balanced e-means stays experimental on AMD GPUs: one card, synthetic data only. Of its kernels, only the changed search is compile-checked for the other AMD
-families. With graph replay its memory is not bounded: the peak reached 2.6× of what the formula gives, in a 60,000 × 64 run on the PyTorch backend. The estimate for
-deterministic mode rests on four runs. NVIDIA has not been re-run on hardware.
+families. With graph replay its memory is not bounded: the peak reached 2.6× of what the formula gives, in a 60,000 × 64 run on the PyTorch backend. The FP16 estimate for
+deterministic mode rests on four runs (three balanced, one `Emeans`). NVIDIA has not been re-run on hardware.
 
 ## v0.2.13 (2026-12-07)
 

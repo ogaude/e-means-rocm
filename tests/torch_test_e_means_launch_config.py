@@ -122,13 +122,14 @@ class LdsBudgetTest(unittest.TestCase):
         sig = dict(row_stride="i64", positions="*i32", count_ptr="*i32", centroid_stride="i64",
                    norms="*fp32", full="*i32", cap_ptr="*i64", packed="*i64", k="i32", d="i32",
                    n_slices="i32")
-        for arch, d, k, exclude in itertools.product(
-                ARCHS.values(), (16, 64, 128, 256, 768), (16, 4096), (False, True)):
+        for arch, d, k, exclude, dtype in itertools.product(
+                ARCHS.values(), (16, 64, 128, 256, 768), (16, 4096), (False, True), ("bf16", "fp16")):
             one, bd, bk, tiles, bm, warps, stages = bt._search_geometry(k, d, hip=True)
             cx = dict(BLOCK_M=bm, BLOCK_K=bk, BLOCK_D=bd, SLICE_TILES=tiles, ONE_D_TILE=one,
                       HAS_FULL=False, FULL_FROM_COUNTS=not exclude, EXCLUDE=exclude)
-            types = dict(sig, rows="*bf16", centroids="*bf16", exclude="*i64" if exclude else "*i32")
-            with self.subTest(arch=arch, d=d, k=k, exclude=exclude):
+            types = dict(sig, rows="*" + dtype, centroids="*" + dtype,
+                         exclude="*i64" if exclude else "*i32")
+            with self.subTest(arch=arch, d=d, k=k, exclude=exclude, dtype=dtype):
                 kernel = _compile(bt._masked_assign_kernel, types, cx, arch, warps, stages)
                 self.assertLessEqual(kernel.metadata.shared, dp.profile_for_arch(arch).lds_bytes)
 
