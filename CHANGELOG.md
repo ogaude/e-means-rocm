@@ -8,6 +8,50 @@ Training speeds in v0.2.6 to v0.2.9 use one benchmark unless an entry says other
 on an RX 9060 XT, on random FP32 data converted to each format (INT8 and FP8 encoded before timing), at three shapes:
 200k × 64 with 1,024 centroids, 1M × 128 with 4,096 and 4M × 128 with 16,384.
 
+## v0.2.14 (2026-12-08)
+
+Tag `e-means-rocm-v0.2.14`.
+
+**Summary:** Fixes a crash of `EmeansBalanced` on AMD GPUs at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters; `memory_estimate` covers `EmeansBalanced`; results are unchanged in every configuration compared with v0.2.13.
+
+*Fixed.* With the capacity cap on (the default), balanced training in v0.2.13 stopped with Triton's `OutOfResources` error
+(67,584 or 133,120 bytes of shared memory needed, 65,536 available) at the sizes above, with every assignment backend. The cause is the
+search that gives the rows evicted from over-full clusters a new cluster: its 128 × 128 tiles with two pipeline stages were chosen
+upstream on an H100 and do not fit AMD GPUs' 64 KiB. On AMD it now uses 64 × 64 tiles with one stage up to d = 256, which need
+at most 32 KiB; NVIDIA settings are unchanged, and a test pins them. `cap_mode=None`, which turns the cap off, avoids the error in v0.2.13.
+
+`memory_estimate` was also below the peak for `Emeans` with FP16 rows, `unused_threshold=0` and
+`torch.use_deterministic_algorithms(True)` (0.88× in one run). It now counts the FP32 copy of the rows that PyTorch's batch sums make, there and
+wherever 16-bit rows take those sums with revival off, so some of these estimates go up.
+
+*Changes.* `memory_estimate` accepts `EmeansBalanced`, which v0.2.13 refused. Balanced training keeps a whole batch of rows and the
+cap's arrays for the run, so it has its own formula. It raises a `ValueError` with graph replay (the default on NVIDIA, opt-in on ROCm;
+pass `cuda_graphs=False`), and a `RuntimeError` without Triton, which balanced GPU training needs with every backend. For FP16 data, ask with the
+`torch.use_deterministic_algorithms` setting you train with.
+
+*Documentation.* Which rows get label -1 with a fractional `nepochs`, and the order of its passes. The `NumpyEmeans`
+limitation at n == k now has the rates of faiss-cpu 1.16.1: the same as this port's in all seven cases with n ≥ k (100 seeds each).
+
+*Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8 unless stated; synthetic data). The 21 settings that crashed in the memory sweeps now train.
+Balanced BF16 training gives the same centroids and labels as v0.2.13, bit for bit, at five shapes where v0.2.13 runs (60k × 32 with 256
+clusters; 200k × 64, 200k × 128 and 200k × 768 with 1,024; 200k × 128 with 8,192; 8 epochs). Its training time there is 0.98× to 1.05× of v0.2.13's
+(medians of 5 alternating rounds, fresh processes, second fit), with overlapping ranges. The changed search alone, timed on 8,192 random BF16 rows, takes
+0.065 ms instead of 0.244 ms at d = 128 with 1,024 clusters and 0.943 ms instead of 3.464 ms with 16,384; in a separate check it took 1.14× as long at
+d = 32 with 64 clusters. The existing classes' 12 training hashes equal v0.2.13's on Triton 3.8 and 3.9.
+
+`memory_estimate` for `EmeansBalanced` (graph replay off) was never below the measured peak in 260 runs, 200 of them with settings drawn at random and 4 with batches above
+2^24 rows: 1.01× to 2.11×, median 1.18×. With PyTorch's allocator capped at the estimate, 81 of 100 random settings trained, 94 with 11% more and all 100 with 25%
+more. In deterministic mode, FP16 was checked in four more runs (three balanced, one `Emeans`): 1.14× to 1.23×.
+
+Tests on gfx1200 with faiss-cpu 1.16.1: 292 passed and 32 skipped, 294 and 30 with graph replay, 292 and 32 on Triton 3.9 with every fast launch
+checked, and 199 and 125 with the GPU hidden. A new test compiles the changed search for four AMD targets (gfx942, gfx950, gfx1100, gfx1200) within their shared memory.
+
+*Hypotheses.* None beyond those of v0.2.13: why balanced FP16 runs differ from run to run is still open.
+
+*Issues.* Balanced e-means stays experimental on AMD GPUs: one card, synthetic data only. Of its kernels, only the changed search is compile-checked for the other AMD
+families. With graph replay its memory is not bounded: the peak reached 2.6× of what the formula gives, in a 60,000 × 64 run on the PyTorch backend. The estimate for
+deterministic mode rests on four runs. NVIDIA has not been re-run on hardware.
+
 ## v0.2.13 (2026-12-07)
 
 Tag `e-means-rocm-v0.2.13`.

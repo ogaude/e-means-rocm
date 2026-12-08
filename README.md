@@ -4,7 +4,7 @@ AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob
 faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
-> **Status: v0.2.13 released (tag `e-means-rocm-v0.2.13`) for RX 9000 (gfx1200), installable with
+> **Status: v0.2.14 released (tag `e-means-rocm-v0.2.14`) for RX 9000 (gfx1200), installable with
 > `pip install emeans-rocm`; synced with upstream faiss v1.16.1. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
@@ -105,8 +105,8 @@ emeans-core does not expose, such as tensors already on the GPU or your own trai
 "Compile-checked" means that every kernel configuration the launcher can pick for that target
 compiles within its shared-memory (LDS) budget, checked by GPU-free tests
 (`torch_test_e_means_launch_config.py`, `torch_test_e_means_int8_compile.py`), and is selected
-automatically, but has not been run. The balanced e-means kernels (v0.2.13) are not part of these checks: whether they fit the
-LDS of the families other than RDNA 4 is unchecked. The compile-checked families use the NVIDIA-fitted tile settings, except that INT8
+automatically, but has not been run. Of the balanced e-means kernels, only the capacity cap's search is part of these checks; whether the
+others fit the LDS of the families other than RDNA 4 is unchecked. The compile-checked families use the NVIDIA-fitted tile settings, except that INT8
 gets a pipeline depth that fits the family's LDS, and gfx950 a 64-row tile and one split-K stage
 (see Known limitations). Sibling chips
 (gfx1101, gfx1201, ...) are matched by family. Other AMD GPUs fall back to native FP32 through
@@ -234,8 +234,8 @@ of its Triton tests are skipped on ROCm.
 | FP8 (v0.2) | FP8 (E4M3) assignment on the families with a native E4M3 matrix instruction, gfx950 and gfx120x. The scaled split's NVIDIA-only `libdevice.ldexp` is replaced on AMD by an exact power-of-two multiply (bit-identical to `torch.ldexp`). gfx942 and gfx11xx refuse FP8 with an error. |
 | Upstream sync (v0.2.6) | faiss `b14b3d69` brought new PTX (revival statistics, the FP64 split step), now plain Triton arithmetic with fusion off (bit-equal to PyTorch on gfx1200); 12 new kernels checked for LDS (`tools/rocm_probe/lds_sweep.py`); an NVIDIA "SM90" batch-sum rule that also matched CDNA no longer does; NumPy fallbacks for three faiss C++ helpers missing from faiss-cpu 1.16.0; INT8/FP8 revival statistics in the fused Triton kernel, codes decoded there, instead of PyTorch scatter-adds. |
 | Tuning | Per-family settings in `triton_assignment.py`, tuned on RDNA4: `_AMD_DIRECT_CONFIGS` (FP32, FP16/BF16, FP8), `_AMD_INT8_CONFIGS` with `_AMD_INT8_SMALL_CONFIGS` (batches up to 4,096 rows; 2,048 at d = 256), `_AMD_SPLIT_K_MAX_ROW_BLOCKS`, and since v0.2.6 `_AMD_DIRECT_SECOND_CONFIGS` / `_AMD_INT8_SECOND_CONFIGS` for launches that also return the second-nearest distance. gfx950 gets a cap to fit 64 KiB of LDS (`_AMD_DIRECT_CONFIGS["cdna4"]`, `_AMD_SPLIT_K_STAGES`). Other families keep the NVIDIA-fitted settings; `_direct_config` is the one place the launcher's choice is made. Gains are under Results. |
-| Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
-| Upstream sync (v0.2.13) | faiss v1.16.1: balanced kernel launches set `enable_fp_fusion` explicitly, balanced graph replay is opt-in on ROCm, `memory_estimate` refuses `EmeansBalanced`, and its FP16/BF16 tests also run on AMD. |
+| Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`; v0.2.14: also `EmeansBalanced`). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
+| Upstream sync (v0.2.13) | faiss v1.16.1: balanced kernel launches set `enable_fp_fusion` explicitly, balanced graph replay is opt-in on ROCm, `memory_estimate` refuses `EmeansBalanced` (v0.2.14 covers it, with graph replay off), and its FP16/BF16 tests also run on AMD. |
 | Graph replay | Training uses the eager loop on ROCm (same results, only speed differs); `EMEANS_ROCM_GRAPH_REPLAY=1` opts in to replay. |
 | Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included.  |
 
@@ -266,8 +266,9 @@ Supported data per GPU and the converters are in the kernel table of the
 - **Several GPUs** (`DistributedEmeans`, `DistributedEmeansBalanced`, sharded centroids) are expected to work on AMD but are
   untested until v0.5; their tests stay skipped on ROCm.
 - **Balanced e-means is experimental on AMD GPUs** (`EmeansBalanced`, new in faiss v1.16.1). It trains
-  on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. `memory_estimate`
-  refuses it, FP16 runs may differ from run to run, and real data and other cards are untested. Details:
+  on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. v0.2.13
+  stops with an `OutOfResources` error at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters, when the capacity cap is on (the default);
+  this is fixed in v0.2.14. FP16 runs may differ from run to run, and real data and other cards are untested. Details:
   the Balanced e-means section of the [e-means README](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means).
   On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer.
 - **Fast kernel launch is verified on ROCm with Triton 3.8.x and 3.9.x only** (v0.2.9; 3.9 since
@@ -284,16 +285,16 @@ Supported data per GPU and the converters are in the kernel table of the
 - **`NumpyEmeans` with as many clusters as rows (n == k) often does not return a permutation, and
   k > n without `init_centroids` fails.** With cluster revival on, a one-row cluster can lose its row while the centroids
   move; revival then splits another cluster into it, and a split late in training leaves one cluster
-  empty and another with two rows. Upstream faiss-cpu 1.16.0 behaves the same way (at n = k = 6 with
-  threshold 0.1, every run had a revival split, in both; the late-split explanation is our reading). The rates depend on the size and
-  the revival mode (100 seeds, d 8, 5 epochs, spherical, clustered data, n == k from 6 to 32): with `unused_threshold=0.1`, 52% to 100% of runs upstream and 67%
-  to 100% here; with this port's default cost-based revival, 26% to 100% (1.16.0's default
-  behaves as 0.1; faiss-cpu 1.16.1 also defaults to cost-based revival, and its rates were not measured). With revival off (`unused_threshold=0`) no run failed, at n == k nor with n
+  empty and another with two rows. Upstream behaves the same way (at n = k = 6 with
+  threshold 0.1, every run had a revival split, in faiss-cpu 1.16.0 and here; the late-split explanation is our reading). The rates depend on the size and
+  the revival mode (100 seeds, d 8, 5 epochs, spherical, clustered data, n == k from 6 to 32). faiss-cpu 1.16.1 and this port (v0.2.13)
+  fail equally often in every case: 67% to 100% of runs with `unused_threshold=0.1`, and 26% to 100% with the default
+  cost-based revival. In faiss-cpu 1.16.0, 52% to 100% of runs fail with either setting. With revival off (`unused_threshold=0`) no run failed, at n == k nor with n
   slightly above k, so callers that need one row per cluster should turn revival off. With k > n,
   upstream raises an unrelated `IndexError` (NumPy) or tensor shape error (PyTorch) whatever the
   revival setting (facebookresearch/faiss#6017); since v0.2.11 this port raises a `ValueError` that
   says to pass `init_centroids` or use k ≤ n. Training k > n from `init_centroids` works. Reported
-  by emeans-dify (v0.2.9); measured 2026-12-01.
+  by emeans-dify (v0.2.9); measured 2026-12-01, rates on faiss-cpu 1.16.1 and v0.2.13 on 2026-12-08.
 - **Training is not always bit-reproducible by default**, on AMD as upstream on NVIDIA. Since the
   upstream b14b3d69 sync, with the Triton backend and cluster revival on (the default, cost-based or
   mass-based), floating-point batch sums are added from label-sorted rows without atomics, up to
@@ -390,7 +391,7 @@ GitHub Actions has no GPU, so CI runs the GPU-free part of the suite; GPU runs s
 
 ## Releases
 
-The latest release is v0.2.13: upstream faiss v1.16.1, with balanced e-means (experimental on AMD GPUs). Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
+The latest release is v0.2.14: it fixes a crash of balanced e-means on AMD GPUs, and `memory_estimate` covers `EmeansBalanced`. Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
 
 ## Roadmap
 

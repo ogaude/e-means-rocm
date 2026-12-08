@@ -304,7 +304,12 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
   allocator capped at the estimate 138 of 158 settings trained, and all did with 25% more (the `0.8` above). Graph
   replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm) and CuTe's row workspaces are not
   counted; with replay, 57 of 57 settings trained with 50% more. It comes from the code and these measurements, so leave some room for settings outside them too. FP8,
-  INT8 and custom quantizers, and `EmeansBalanced`, raise a `ValueError` on a GPU; INT8 and UINT8 rows need `QuantizedEmeans`.
+  INT8 and custom quantizers raise a `ValueError` on a GPU; INT8 and UINT8 rows need `QuantizedEmeans`.
+- `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 260 runs,
+  200 of them with settings drawn at random, median 1.18× and 1.01× to 2.11×. With the allocator capped at the estimate 81 of 100
+  settings trained, and all did with 25% more. With graph replay (the default on NVIDIA, opt-in on ROCm) it raises a `ValueError`:
+  the peak reached 2.6× the estimate there, so pass `cuda_graphs=False` to get one. For FP16 data, ask with the
+  `torch.use_deterministic_algorithms` setting you train with, because it changes how batch sums are made.
 
 
 ### Data too big for memory
@@ -759,7 +764,8 @@ On a GPU, balanced training needs Triton, also with `assignment_backend="native"
 - Over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
 - BF16 runs repeated bit for bit. FP16 runs at 200k × 128 did not, unless `torch.use_deterministic_algorithms(True)` was set.
 - Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
-- `memory_estimate` refuses it. Real data, other AMD cards and several GPUs are untested, and its kernel settings are upstream's, chosen on an H100.
+- `memory_estimate` covers it, except with graph replay (see above).
+- Real data, other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles of the capacity cap's search, which did not fit AMD GPUs' shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
 
 On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer; with an older version it raises an error that says so.
 
