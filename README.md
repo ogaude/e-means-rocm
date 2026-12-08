@@ -269,7 +269,7 @@ Supported data per GPU and the converters are in the kernel table of the
 - **Balanced e-means is experimental on AMD GPUs** (`EmeansBalanced`, new in faiss v1.16.1). It trains
   on an RX 9060 XT with a loss and a balance like those of the CPU class, on synthetic data only. v0.2.13
   stops there with an `OutOfResources` error at d = 129 to 256, and at d = 65 to 128 with up to 128 clusters, when the capacity cap is on (the default);
-  this is fixed in v0.2.14. FP16 runs may differ from run to run, and real data and other cards are untested. Details:
+  this is fixed in v0.2.14. In v0.2.14 and earlier, runs may differ from one to the next (see the reproducibility entry below). Real data and other cards are untested. Details:
   the Balanced e-means section of the [e-means README](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means).
   On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer.
 - **Fast kernel launch is verified on ROCm with Triton 3.8.x and 3.9.x only** (v0.2.9; 3.9 since
@@ -308,6 +308,9 @@ Supported data per GPU and the converters are in the kernel table of the
   codes exactly and decodes once per batch, so INT8 repeats bit for bit too, and since v0.2.8
   FP8 code units are summed from label-sorted rows instead of with atomics. Revival off,
   d < 128 and d > 4,096 are not measured.
+  Balanced e-means (`EmeansBalanced`) differs: after v0.2.14, on the four AMD families, its batch sums always come from
+  label-sorted rows, with the Triton and PyTorch backends, at any d and for batches up to 2^24 rows,
+  and its distances are added in a fixed order.
   `torch.use_deterministic_algorithms(True)` makes runs identical on every path measured,
   including INT8. Re-measured on v0.2.11 with both tested stacks (torch 2.14 with Triton 3.8,
   torch 2.15 with Triton 3.9): all 32 supported configurations of the matrix repeated bit for bit

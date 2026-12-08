@@ -672,6 +672,32 @@ class FusedCap:
 # Fused batch distance, counts and bias step (the exact band).
 # --------------------------------------------------------------------------
 
+_SEGMENT_COLUMNS = 4096  # accumulate_segments' widest rows
+
+
+def accumulate_ordered(rows, labels, stats):
+    """Add [x | 1] rows to FP32 stats by label, deterministically, for rows of any width; False if refused.
+
+    Rows above 4,096 columns are summed in column slices that share one label sort. One kernel over all
+    the columns took 107 s to compile (Triton 3.9, d = 5,000), the slices take a few seconds.
+    """
+    from . import triton_assignment as ta
+
+    d, width = rows.shape[1], _SEGMENT_COLUMNS
+    if d <= width or stats.dtype != torch.float32:
+        return ta.accumulate_segments(rows, labels, stats)
+    segments = (labels, *ta._label_segments(labels, len(stats)))
+    part = stats.new_empty(len(stats), width + 1)  # the kernel adds the counts after the sums
+    begin = 0
+    while d - begin > width:
+        part.zero_()
+        if not ta.accumulate_segments(rows[:, begin:begin + width], labels, part, segments):
+            return False  # the first slice: nothing is added yet
+        stats[:, begin:begin + width] += part[:, :-1]
+        begin += width
+    return ta.accumulate_segments(rows[:, begin:], labels, stats[:, begin:], segments)
+
+
 @triton.jit
 def _batch_distance_kernel(dist, codes, bias, shift_ptr, batch_sum, epoch_sum, counts, n,
                            COUNT: tl.constexpr, EPOCH: tl.constexpr, BLOCK: tl.constexpr):
@@ -684,6 +710,21 @@ def _batch_distance_kernel(dist, codes, bias, shift_ptr, batch_sum, epoch_sum, c
     tl.atomic_add(batch_sum, total)
     if EPOCH:
         tl.atomic_add(epoch_sum, total)
+    if COUNT:
+        tl.atomic_add(counts + code, tl.full((BLOCK,), 1, counts.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _partial_distance_kernel(dist, codes, bias, shift_ptr, partial, counts, n, COUNT: tl.constexpr,
+                             BLOCK: tl.constexpr):
+    """_batch_distance_kernel with each program's sum stored, for the caller to add in a fixed order."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    code = tl.load(codes + offs, mask=mask, other=0)
+    true = (tl.load(dist + offs, mask=mask, other=0.0) - tl.load(shift_ptr)
+            + tl.load(bias + code, mask=mask, other=0.0))
+    tl.store(partial + pid, tl.sum(tl.where(mask, true, 0.0).to(tl.float64), axis=0))
     if COUNT:
         tl.atomic_add(counts + code, tl.full((BLOCK,), 1, counts.dtype.element_ty), mask=mask)
 
@@ -737,17 +778,33 @@ class FusedBias:
         self.batch_sum = torch.zeros((), dtype=torch.float64, device=device)
         self.distance_next = torch.zeros((), dtype=torch.float32, device=device)
         self.counts = torch.zeros(k, dtype=torch.int64 if self.wide else torch.float32, device=device)
+        # ROCm: the programs' sums, added in a fixed order so that runs repeat. One or two programs
+        # need none: their atomic additions to a zeroed sum have one result.
+        programs = triton.cdiv(n, self.BLOCK)
+        self.partial = (torch.zeros(programs, dtype=torch.float64, device=device)
+                        if torch.version.hip is not None and programs > 2 else None)
 
     def distances(self, dist, codes, bias, shift, epoch_sum, count):
         """Sum of dist - shift + bias[codes] into ``batch_sum`` (and the epoch's
         FP64 sum); with ``count``, per-cluster counts into ``counts``."""
-        self.batch_sum.zero_()
         if count:
             self.counts.zero_()
+        if self.partial is not None:
+            _partial_distance_kernel[(len(self.partial),)](
+                dist, codes, bias, shift, self.partial, self.counts, self.n,
+                COUNT=count, BLOCK=self.BLOCK, enable_fp_fusion=True)
+            torch.sum(self.partial, dim=0, out=self.batch_sum)
+            if epoch_sum is not None:
+                epoch_sum += self.batch_sum
+            return self.batch_sum
+        self.batch_sum.zero_()
+        ordered = torch.version.hip is not None  # the running sum is not zero: add the batch's total to it
         _batch_distance_kernel[(triton.cdiv(self.n, self.BLOCK),)](
             dist, codes, bias, shift, self.batch_sum,
             self.batch_sum if epoch_sum is None else epoch_sum, self.counts, self.n,
-            COUNT=count, EPOCH=epoch_sum is not None, BLOCK=self.BLOCK, enable_fp_fusion=True)
+            COUNT=count, EPOCH=epoch_sum is not None and not ordered, BLOCK=self.BLOCK, enable_fp_fusion=True)
+        if ordered and epoch_sum is not None:
+            epoch_sum += self.batch_sum
         return self.batch_sum
 
     def band(self, counts, lam, mu, bias, distance, scale, u, first, rate):

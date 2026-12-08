@@ -306,8 +306,8 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
   replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm) and CuTe's row workspaces are not
   counted; with replay, 57 of 57 settings trained with 50% more. It comes from the code and these measurements, so leave some room for settings outside them too. FP8,
   INT8 and custom quantizers raise a `ValueError` on a GPU; INT8 and UINT8 rows need `QuantizedEmeans`.
-- `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 260 runs,
-  200 of them with settings drawn at random, median 1.18× and 1.01× to 2.11×. With the allocator capped at the estimate 81 of 100
+- `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 230 runs,
+  100 of them with settings drawn at random, median 1.14× and 1.01× to 1.89×. In v0.2.14, with the allocator capped at the estimate 81 of 100
   settings trained, and all did with 25% more. With graph replay (the default on NVIDIA, opt-in on ROCm) it raises a `ValueError`:
   the peak reached 2.6× the estimate there, so pass `cuda_graphs=False` to get one.
 
@@ -546,6 +546,9 @@ Which implementation your run will use (CuTe, Triton, PyTorch) is automatically 
   codes exactly and decodes once per batch, so INT8 repeats bit for bit too, and since v0.2.8
   FP8 code units are summed from label-sorted rows instead of with atomics. Revival off,
   d < 128 and d > 4,096 are not measured.
+  Balanced e-means (`EmeansBalanced`) differs: after v0.2.14, on the four AMD families, its batch sums always come from
+  label-sorted rows, with the Triton and PyTorch backends, at any d and for batches up to 2^24 rows,
+  and its distances are added in a fixed order.
   For identical runs on every path, call `torch.use_deterministic_algorithms(True)`.
 - `assignment_backend="native"` (PyTorch) handles FP32, FP16 and BF16 on the four families, as on
   NVIDIA SM80+; it is verified on gfx1200 and 2.7× to 15× slower than Triton for FP16/BF16,
@@ -762,7 +765,7 @@ On a GPU, balanced training needs Triton, also with `assignment_backend="native"
 
 - It trains with FP32 (converted to BF16), FP16 and BF16 data, on the Triton and PyTorch assignment backends.
 - Over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
-- BF16 runs repeated bit for bit. FP16 runs at 200k × 128 did not, unless `torch.use_deterministic_algorithms(True)` was set.
+- After v0.2.14, runs repeat bit for bit (centroids, labels, bias and `obj`): one result in 10 runs in each of 32 cases, at d = 64 to 9,000 and batches of 512 to 65,536 rows, with FP16 and BF16 data, on the Triton and PyTorch backends. Batches above 2^24 rows use FP64 sums in no fixed order. In v0.2.14, the same runs differed every time in 30 of the 32 cases; BF16 at d = 128 and 768 on Triton repeated. `torch.use_deterministic_algorithms(True)` made the FP16 and BF16 runs tested at d up to 768 repeat there.
 - Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
 - `memory_estimate` covers it, except with graph replay (see above).
 - Real data, other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.

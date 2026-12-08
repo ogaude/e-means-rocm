@@ -33,15 +33,16 @@ from functools import partial
 
 import torch
 
-from .base import _CHECK_UNUSED_EVERY, _epoch_seed, _wide_statistics
+from .base import _CHECK_UNUSED_EVERY, _epoch_seed, _same_operation, _wide_statistics
 from .balanced_recipe import (
     _DISTANCE_SCALE_RATE, _POLISH_U_CAP, _SPLIT_EPS,
     _balanced_run_recipe, _balanced_schedule, _validate_balanced_options,
     _check_balanced_batch, _check_balanced_epoch,
     cosine_scale, cap_rows, resolve_balanced_recipe, split_epochs,
 )
-from .device_profile import graph_replay_supported
+from .device_profile import amd_triton_supported, graph_replay_supported
 from .e_means_torch import Emeans, _torch_generator
+from .torch_backend import TorchBackend, TritonBackend
 
 
 _FIRST_PLAN_STEP = 5
@@ -729,11 +730,22 @@ class EmeansBalanced(Emeans):
         n = len(rows_all)
         chunk = self.recipe["assignment_chunk_size"]
         stats = self._batch_stats.zero_()
-        self._execution_backend.begin_batch(stats, min(chunk, n))
+        backend = self._execution_backend
+        backend.begin_batch(stats, min(chunk, n))
+        # AMD target families: sums over label-sorted rows with both built-in backends, so that the sums
+        # repeat bit for bit; the backends' own may add in any order.
+        ordered = amd_triton_supported(stats.device) and any(
+            _same_operation(backend.accumulate, method, backend)
+            for method in (TorchBackend.accumulate, TritonBackend.accumulate))
         for begin in range(0, n, chunk):
             end = min(begin + chunk, n)
-            rows = rows_all[begin:end]
-            self._execution_backend.accumulate(rows, codes[begin:end], stats, self._logical_batch_size())
+            rows, labels = rows_all[begin:end], codes[begin:end]
+            if ordered:
+                from .balanced_triton import accumulate_ordered
+
+                if accumulate_ordered(rows, labels, stats):  # False for FP64 sums (batches above 2**24 rows)
+                    continue
+            backend.accumulate(rows, labels, stats, self._logical_batch_size())
         return stats, stats[:, -1]
 
     def _batch_statistics(self, rows_all, codes, true_dist, training):

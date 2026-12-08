@@ -196,7 +196,7 @@ def _element_size(dtype):
     return torch.empty(0, dtype=dtype).element_size()
 
 
-def _balanced_bytes(model, n, given, dtype, compute, backend):
+def _balanced_bytes(model, n, given, dtype, compute, backend, device):
     """Bytes EmeansBalanced.train allocates beside its input, before the margin.
 
     The device path (BF16 or FP16 operands) keeps a whole batch of rows and the cap's
@@ -204,6 +204,7 @@ def _balanced_bytes(model, n, given, dtype, compute, backend):
     """
     from .balanced_recipe import resolve_balanced_recipe
     from .base import _wide_statistics
+    from .device_profile import amd_triton_supported
 
     if compute not in (torch.bfloat16, torch.float16):
         raise ValueError("memory_estimate covers EmeansBalanced with BF16 or FP16 operands, not %s"
@@ -243,10 +244,14 @@ def _balanced_bytes(model, n, given, dtype, compute, backend):
         assign = rows * (max(8 * d, 8 * min(k, model.centroid_chunk_size)) + 64)
         total += _ADDMM_WORKSPACE
     rank = 48 * batch                                 # torch.sort of the batch's INT64 keys
-    if not native and not wide and (not torch.are_deterministic_algorithms_enabled()
-                                    if compute is torch.float16 else 128 <= d <= 4096):
-        # Triton sums: FP16 in place; BF16 sorts a chunk's labels and sums long runs in pieces.
+    if not wide and (amd_triton_supported(device)
+                     or not native and (not torch.are_deterministic_algorithms_enabled()
+                                        if compute is torch.float16 else 128 <= d <= 4096)):
+        # Triton sums: sort a chunk's labels and sum long runs in pieces (AMD: every format and
+        # backend, wide rows in slices of 4,096 columns; else BF16 with Triton). Other FP16 sums run in place.
         sums = rows * 48 + 8 * (rows // 256 + 1) * 2 * d + 16 * k
+        if d > 4096 and amd_triton_supported(device):
+            sums += 4 * 4097 * k                      # the sums of one slice
     else:
         total += rows * (d + 1) * (12 if wide else 4)  # PyTorch sums: FP32 operand, FP64 beside it
         sums = rows * 4 * d
@@ -291,7 +296,8 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     the capacity cap's arrays for the run. It is covered with BF16 or FP16 operands, which FP32
     rows are converted to where the GPU supports them; FP32 operands raise a ValueError, and so
     does graph replay (the default on NVIDIA): pass ``cuda_graphs=False``. As for FP16 rows in general,
-    ask with the ``torch.use_deterministic_algorithms`` setting you train with: it changes the batch sums.
+    ask with the ``torch.use_deterministic_algorithms`` setting you train with: it changes the batch sums
+    (not those of balanced training on AMD GPUs).
 
     The bound is on allocated bytes (``torch.cuda.max_memory_allocated``). PyTorch's
     allocator reserves more than that: leave 25% above the estimate, or 50% with graph replay. Graph replay (the
@@ -370,7 +376,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         if model.cuda_graphs and graph_replay_supported(device):
             raise ValueError("memory_estimate does not cover EmeansBalanced with graph replay, whose "
                              "memory pool it cannot bound; use cuda_graphs=False")
-        total = _balanced_bytes(model, n, given, dtype, compute, backend)
+        total = _balanced_bytes(model, n, given, dtype, compute, backend, device)
         return int(total * _MARGIN) + (given * d * _element_size(dtype) if include_input else 0)
     law, _ = _resolve_batch_law(model.batch_law, d)
     batch, _ = _resolve_recipe(n, k, model.nepochs, law, model.batch_size, model.alpha0)

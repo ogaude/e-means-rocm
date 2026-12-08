@@ -8,6 +8,32 @@ Training speeds in v0.2.6 to v0.2.9 use one benchmark unless an entry says other
 on an RX 9060 XT, on random FP32 data converted to each format (INT8 and FP8 encoded before timing), at three shapes:
 200k × 64 with 1,024 centroids, 1M × 128 with 4,096 and 4M × 128 with 16,384.
 
+## Unreleased
+
+**Summary:** balanced e-means repeats bit for bit on AMD GPUs without deterministic mode (batches up to 2^24 rows), at 0.90× to 1.07× of v0.2.14's training time with default batch sizes and 0.37× to 0.52× above d = 4,096.
+
+*Changes.* On the four AMD families, `EmeansBalanced` and `DistributedEmeansBalanced` (untested on AMD) add their batch sums from label-sorted rows with the Triton and PyTorch backends, at any d, for batches up to 2^24 rows. FP16 sums
+used atomic additions with the Triton backend; the PyTorch backend, and the Triton one for BF16 below d = 128 and above 4,096, used `index_add_`, which also adds in no fixed order. Rows above 4,096 columns are summed in slices.
+On ROCm, the distances of a batch above 2,048 rows are added in a fixed order too; they set `obj` and the size of the bias steps. For the same seed, results can differ from v0.2.14's; for FP32 and BF16 data at d = 128 to 4,096 with the Triton backend,
+only through the order of the distances. The non-balanced classes and NVIDIA are unchanged. `memory_estimate` follows the new sums.
+The compile tests cover every balanced kernel that AMD GPUs launch, on the four families: at most 32 KiB of shared memory for those added.
+
+*Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8 unless stated; synthetic data). Repeatability: 10 runs in fresh processes in each of 32 cases (d = 64 to 9,000, batches of 512 to 65,536 rows, FP16 and BF16, Triton and PyTorch backends, rows whose size varies
+by a factor of 10,000) gave one result each for centroids, labels, bias and `obj`. v0.2.14 gave 10 different results in 30 of them; BF16 at d = 128 and 768 with Triton repeated.
+
+Training time against v0.2.14 (median of 7 alternating rounds): with default batch sizes (4 shapes, d = 32 to 768), Triton FP16 1.04× to 1.06×, Triton BF16 0.98× to 1.07×, PyTorch backend 0.90× to 1.06×;
+with batches of 65,536 rows (1M × 64, 1,024 clusters), 0.67×, 0.59× and 0.88×; at d = 5,000 to 9,000, Triton 0.37× to 0.44× and PyTorch backend 0.45× to 0.52×. The first fit at d = 5,000 and 8,191 compiles for 2 to 3 s longer.
+
+Old and new sums on the same data (10 seeds at each of 4 shapes, d = 32 to 768, before the change to the distances): the same labels, and centroids at most 1.2e-7 apart.
+
+`memory_estimate` for `EmeansBalanced` was never below the measured peak in 230 new runs, 100 of them with settings drawn at random: median 1.14×, 1.01× to 1.89×.
+
+Tests on gfx1200 with faiss-cpu 1.16.1: 299 passed and 32 skipped, 301 and 30 with graph replay, 299 and 32 on Triton 3.9 with every fast launch checked, 202 and 129 with the GPU hidden.
+
+*Hypotheses.* None. The open question of v0.2.13 and v0.2.14, why balanced FP16 runs differ, is answered: in the traced runs the batch sums differed first, with equal rows, labels and counts.
+
+*Issues.* Batches above 2^24 rows still use FP64 sums in no fixed order: repeatability is not guaranteed there, although 6 runs at 17.5M × 8 with a batch of 17M rows gave one result, with FP16 and with BF16 data. Balanced e-means stays experimental on AMD GPUs: one card, synthetic data only; the other families are compile-checked only.
+
 ## v0.2.14 (2026-12-08)
 
 Tag `e-means-rocm-v0.2.14`.

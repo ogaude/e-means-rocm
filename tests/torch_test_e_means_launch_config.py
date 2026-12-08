@@ -93,7 +93,7 @@ BALANCED_TYPES = dict(
                                  "flags", "positions", "counter", "count_ptr", "total_ptr", "second_l")},
     **{name: "*fp32" for name in ("dist", "second_d", "row_norm", "margin", "score", "key_values", "bias",
                                   "shift_ptr", "lam", "mu", "distance", "distance_next", "scale_ptr", "norms")},
-    **{name: "*fp64" for name in ("batch_sum", "epoch_sum")},
+    **{name: "*fp64" for name in ("batch_sum", "epoch_sum", "partial")},
     **{name: "i32" for name in ("n", "d", "k", "column", "begin", "max_rows", "counts_stride", "logical_n")},
     **{name: "fp32" for name in ("inv_n", "u", "share", "rate", "lower_factor", "upper_factor")},
     arrived="*i8", x_stride="i64")
@@ -126,6 +126,7 @@ def _balanced_cases():
     yield "_round_apply_kernel", dict(block, ADD_HELD=True), {}
     for count, counts in itertools.product((False, True), ("*fp32", "*i64")):
         yield "_batch_distance_kernel", dict(block, COUNT=count, EPOCH=False), dict(counts=counts)
+        yield "_partial_distance_kernel", dict(block, COUNT=count), dict(counts=counts)
     for first, (wide, counts) in itertools.product(
             (False, True), ((False, "*fp32"), (True, "*fp64"), (True, "*i64"))):
         yield "_band_kernel", dict(block, FIRST=first, WIDE=wide), dict(counts=counts)
@@ -197,18 +198,31 @@ class LdsBudgetTest(unittest.TestCase):
                                         options=dict(enable_fp_fusion=True))
                 self.assertLessEqual(kernel.metadata.shared, dp.profile_for_arch(arch).lds_bytes)
 
+    def test_byte_stats_fit(self):
+        # Emeans' FP16 sums with revival off (accumulate_bytes).
+        for arch, d in itertools.product(ARCHS.values(), (8, 128, 4096, 6144)):
+            sig = dict(rows="*fp16", labels="*i64", stats="*fp32", n="i32", row_stride="i64",
+                       label_stride="i64", stats_stride="i64")
+            with self.subTest(arch=arch, d=d):
+                kernel = _compile(ta._byte_stats_kernel, sig, dict(d=d, SHIFT=False, BLOCK=512), arch, 4, 2)
+                self.assertLessEqual(kernel.metadata.shared, dp.profile_for_arch(arch).lds_bytes)
+
     def test_balanced_sums_and_update_fit(self):
-        # Shared kernels as balanced training launches them: FP16 sums, and the EMA with device
-        # rates (FP64 statistics above 2**24 rows a batch).
+        # Shared kernels as balanced training launches them: label-sorted sums (at most
+        # 4,096 columns at a time), and the EMA with device rates (FP64 statistics above 2**24 rows a batch).
         for arch in ARCHS.values():
             budget = dp.profile_for_arch(arch).lds_bytes
-            for d in (8, 128, 4096):
-                cx = dict(d=d, SHIFT=False, BLOCK=512)
-                sig = dict(rows="*fp16", labels="*i64", stats="*fp32", n="i32", row_stride="i64",
-                           label_stride="i64", stats_stride="i64")
-                with self.subTest(arch=arch, kernel="byte_stats", d=d):
-                    kernel = _compile(ta._byte_stats_kernel, sig, cx, arch, 4, 2)
-                    self.assertLessEqual(kernel.metadata.shared, budget)
+            for rows, labels, block_d in itertools.product(("*fp16", "*bf16"), ("*i16", "*i32"),
+                                                           (1, 8, 128, 256, 512, 1024, bt._SEGMENT_COLUMNS)):
+                small = (4, 1) if block_d <= 128 else (2, 2 if block_d <= 512 else 4)
+                for block_r, warps in ((16, 4), small):  # accumulate_segments' two choices
+                    sig = dict(rows=rows, order="*i64", offsets="*i64", sorted_labels=labels, partial="*fp32",
+                               counter="*i32", stats="*fp32", d="i32", n="i32", pieces="i32", row_stride="i64",
+                               stats_stride="i64")
+                    cx = dict(BLOCK_R=block_r, BLOCK_D=block_d, LONG=ta._LONG_SEGMENT)
+                    with self.subTest(arch=arch, kernel="segment_sums", rows=rows, labels=labels, **cx):
+                        kernel = _compile(ta._segment_sums_kernel, sig, cx, arch, warps, 2)
+                        self.assertLessEqual(kernel.metadata.shared, budget)
             for wide, block_d in itertools.product((False, True), (8, 128, 1024)):
                 stats = "*fp64" if wide else "*fp32"
                 sig = dict(sums=stats, counts=stats, centroids="*fp32", usage="*fp32", k="i32", d="i32",

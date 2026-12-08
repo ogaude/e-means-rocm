@@ -208,17 +208,22 @@ class MemoryEstimateTest(unittest.TestCase):
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_fp16_bound_holds_in_deterministic_mode(self):
-        # FP16 batch sums then run in PyTorch, with an FP32 copy of the rows.
+        # FP16 batch sums then run in PyTorch, with an FP32 copy of the rows (balanced training on AMD:
+        # only above 2**24 rows a batch, the last case, in FP64).
         before = torch.are_deterministic_algorithms_enabled()
         self.addCleanup(torch.use_deterministic_algorithms, before)
         torch.use_deterministic_algorithms(True)
-        for cls, options in ((EmeansBalanced, dict(cuda_graphs=False)), (Emeans, dict(unused_threshold=0))):
-            with self.subTest(cls=cls.__name__):
+        for cls, d, n, options in ((EmeansBalanced, 1024, 100_000, dict(cuda_graphs=False)),
+                                   (EmeansBalanced, 5000, 20_000, dict(cuda_graphs=False)),
+                                   (EmeansBalanced, 8200, 20_000, dict(cuda_graphs=False)),
+                                   (Emeans, 1024, 100_000, dict(unused_threshold=0)),
+                                   (EmeansBalanced, 4, 2**25 + 2, dict(cuda_graphs=False, cap_mode=None))):
+            with self.subTest(cls=cls.__name__, d=d):
                 def model():
-                    return cls(1024, 256, nepochs=2, batch_size=50_000, assignment_backend="triton", **options)
+                    return cls(d, 256, nepochs=2, batch_size=n // 2, assignment_backend="triton", **options)
                 torch.cuda.empty_cache()
                 base = torch.cuda.memory_allocated()
-                x = torch.randn(100_000, 1024, device="cuda", dtype=torch.float16)
+                x = torch.randn(n, d, device="cuda", dtype=torch.float16)
                 estimate = memory_estimate(model(), len(x), x.dtype, "cuda")
                 torch.cuda.reset_peak_memory_stats()
                 model().train(x)
