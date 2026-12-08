@@ -92,16 +92,18 @@ def _masked_assign_kernel(
         tl.atomic_min(packed + offs_m, word, mask=mask_m)
 
 
-def _search_geometry(k, d):
-    """(one d tile?, BLOCK_D, BLOCK_K, SLICE_TILES, BLOCK_M, warps). Measured on H100
+def _search_geometry(k, d, hip=False):
+    """(one d tile?, BLOCK_D, BLOCK_K, SLICE_TILES, BLOCK_M, warps, stages). Measured on H100
     (scripts/core/masked_bench.py): 128 x 128 tiles, 4 warps, 2 stages, 8 tiles per slice
-    were fastest at d = 96, 128 and 256 (1.4-1.9x the 8-warp geometry)."""
+    were fastest at d = 96, 128 and 256 (1.4-1.9x the 8-warp geometry).
+
+    AMD: those tiles need up to 258 KiB of LDS, of 64 KiB. 64 x 64 tiles with one stage need at
+    most 32 KiB on every family and were the fastest, or tied, of the tiles tried on gfx1200 at d = 128 and 256."""
     one_tile = d <= 256
     block_d = max(16, triton.next_power_of_2(d)) if one_tile else 64
-    block_k = 128 if one_tile else 64
-    block_m = 128 if one_tile else 64
+    block_k = block_m = 128 if one_tile and not hip else 64
     slice_tiles = max(1, min(8, triton.cdiv(k, block_k)))
-    return one_tile, block_d, block_k, slice_tiles, block_m, 4 if one_tile else 8
+    return one_tile, block_d, block_k, slice_tiles, block_m, 4 if one_tile else 8, 1 if one_tile and hip else 2
 
 
 def _masked_search(rows, positions, count, centroids, norms, full, packed, max_rows,
@@ -121,7 +123,8 @@ def _masked_search(rows, positions, count, centroids, norms, full, packed, max_r
         raise ValueError("rows are narrower than the centroids")
     if k >= 2**31:
         raise ValueError("masked search needs k < 2**31")
-    one_tile, block_d, block_k, slice_tiles, block_m, warps = _search_geometry(k, d)
+    one_tile, block_d, block_k, slice_tiles, block_m, warps, stages = _search_geometry(
+        k, d, torch.version.hip is not None)
     n_slices = triton.cdiv(k, block_k * slice_tiles)
     sms = torch.cuda.get_device_properties(rows.device).multi_processor_count
     items = triton.cdiv(max(1, max_rows), block_m) * n_slices
@@ -134,7 +137,7 @@ def _masked_search(rows, positions, count, centroids, norms, full, packed, max_r
             packed, k, d, n_slices,
             BLOCK_M=block_m, BLOCK_K=block_k, BLOCK_D=block_d, SLICE_TILES=slice_tiles,
             ONE_D_TILE=one_tile, HAS_FULL=full is not None, FULL_FROM_COUNTS=held is not None,
-            EXCLUDE=exclude is not None, num_warps=warps, num_stages=2, enable_fp_fusion=True)
+            EXCLUDE=exclude is not None, num_warps=warps, num_stages=stages, enable_fp_fusion=True)
 
 
 # --------------------------------------------------------------------------

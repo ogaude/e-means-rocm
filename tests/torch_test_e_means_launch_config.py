@@ -22,6 +22,7 @@ try:
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
+    from faiss.contrib.e_means import balanced_triton as bt
     from faiss.contrib.e_means import device_profile as dp
     from faiss.contrib.e_means import triton_assignment as ta
     HAVE_TRITON = True
@@ -115,6 +116,26 @@ class LdsBudgetTest(unittest.TestCase):
                     with self.subTest(arch=arch, kind=kind, d=d, outputs=variant):
                         kernel = _compile(ta._assign_kernel, sig, cx, arch, warps, stages)
                         self.assertLessEqual(kernel.metadata.shared, budget)
+
+    def test_balanced_masked_search_fits(self):
+        # One centroid tile a slice needs the most LDS, so small k as well as large.
+        sig = dict(row_stride="i64", positions="*i32", count_ptr="*i32", centroid_stride="i64",
+                   norms="*fp32", full="*i32", cap_ptr="*i64", packed="*i64", k="i32", d="i32",
+                   n_slices="i32")
+        for arch, d, k, exclude in itertools.product(
+                ARCHS.values(), (16, 64, 128, 256, 768), (16, 4096), (False, True)):
+            one, bd, bk, tiles, bm, warps, stages = bt._search_geometry(k, d, hip=True)
+            cx = dict(BLOCK_M=bm, BLOCK_K=bk, BLOCK_D=bd, SLICE_TILES=tiles, ONE_D_TILE=one,
+                      HAS_FULL=False, FULL_FROM_COUNTS=not exclude, EXCLUDE=exclude)
+            types = dict(sig, rows="*bf16", centroids="*bf16", exclude="*i64" if exclude else "*i32")
+            with self.subTest(arch=arch, d=d, k=k, exclude=exclude):
+                kernel = _compile(bt._masked_assign_kernel, types, cx, arch, warps, stages)
+                self.assertLessEqual(kernel.metadata.shared, dp.profile_for_arch(arch).lds_bytes)
+
+    def test_balanced_masked_search_is_unchanged_on_nvidia(self):
+        self.assertEqual(bt._search_geometry(4096, 256), (True, 256, 128, 8, 128, 4, 2))
+        self.assertEqual(bt._search_geometry(16, 100), (True, 128, 128, 1, 128, 4, 2))
+        self.assertEqual(bt._search_geometry(4096, 768), (False, 64, 64, 8, 64, 8, 2))
 
     def test_split_k_kernels_fit(self):
         for family, arch in ARCHS.items():
