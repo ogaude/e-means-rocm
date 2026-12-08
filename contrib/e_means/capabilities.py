@@ -6,8 +6,8 @@
   installed software as training, without running a kernel. ``explain=True`` also
   gives the reason for a refusal.
 * ``memory_estimate(model, n, dtype, device)`` returns an upper bound, in bytes, on
-  the GPU memory an untrained ``Emeans`` or ``QuantizedEmeans`` (without a quantizer,
-  or with a ``CastQuantizer``) needs to ``train`` on ``n`` rows, so a caller can choose
+  the GPU memory an untrained ``Emeans``, ``EmeansBalanced`` or ``QuantizedEmeans``
+  (without a quantizer, or with a ``CastQuantizer``) needs to ``train`` on ``n`` rows, so a caller can choose
   between ``train`` and the streaming loop (``begin``/``accumulate``/``update``/
   ``finalize``) up front.
 
@@ -196,10 +196,76 @@ def _element_size(dtype):
     return torch.empty(0, dtype=dtype).element_size()
 
 
+def _balanced_bytes(model, n, given, dtype, compute, backend):
+    """Bytes EmeansBalanced.train allocates beside its input, before the margin.
+
+    The device path (BF16 or FP16 operands) keeps a whole batch of rows and the cap's
+    workspace for the run, so the batch counts in full, not one assignment chunk of it.
+    """
+    from .balanced_recipe import resolve_balanced_recipe
+    from .base import _wide_statistics
+
+    if compute not in (torch.bfloat16, torch.float16):
+        raise ValueError("memory_estimate covers EmeansBalanced with BF16 or FP16 operands, not %s"
+                         % (compute,))
+    d, k = int(model.d), int(model.k)
+    plan = resolve_balanced_recipe(n, k, model.train_epochs, model.polish_epochs,
+                                   model.batch_law, model.batch_size, model.alpha0)
+    batch, wide = plan["batch_size"], _wide_statistics(plan["batch_size"])
+    native = backend == "native"
+    if model.assignment_chunk_size is not None:
+        chunk = model.assignment_chunk_size
+    else:
+        width = max(d, min(k, model.centroid_chunk_size)) if native else d
+        chunk = min(2**20, max(8192, 2**26 // width))
+    rows = min(batch, chunk)
+    stored, computed = _element_size(dtype), _element_size(compute)
+    padded = d + -d % 16                              # Triton pads rows and centroids to 16 columns
+    pad = computed * padded if not native and d % 16 else 0
+
+    # Held for the whole run.
+    total = 8 * n + (8 * n if model.capture_assignments else 0)       # shuffle order, labels
+    if n < given:
+        total += n * (d * stored + 8) + (8 * given if model.capture_assignments else 0)
+    total += k * d * 8                                # the initial and the current centroids
+    total += k * (d + 1) * (8 if wide else 4)         # batch sums
+    total += k * (computed * padded + 80)             # converted centroids; usage, bias, cap counts
+    total += batch * (computed * d + 80)              # gathered rows, labels, distances, cap arrays
+    if backend == "cute":
+        total += batch * (computed * d + 12)          # FusedCap's bucket buffers
+    total += 68 * (plan["train_steps"] + plan["polish_steps"])        # schedule and cap statistics
+
+    # Phases that do not overlap.
+    shuffle = 49 * n                                  # torch.randperm, beside the previous order
+    prepare = k * (8 * d + pad)                       # FP32 centroids and their squares
+    assign = rows * (pad + 12)
+    if native:
+        assign = rows * (max(8 * d, 8 * min(k, model.centroid_chunk_size)) + 64)
+        total += _ADDMM_WORKSPACE
+    rank = 48 * batch                                 # torch.sort of the batch's INT64 keys
+    if not native and not wide and (not torch.are_deterministic_algorithms_enabled()
+                                    if compute is torch.float16 else 128 <= d <= 4096):
+        # Triton sums: FP16 in place; BF16 sorts a chunk's labels and sums long runs in pieces.
+        sums = rows * 48 + 8 * (rows // 256 + 1) * 2 * d + 16 * k
+    else:
+        total += rows * (d + 1) * (12 if wide else 4)  # PyTorch sums: FP32 operand, FP64 beside it
+        sums = rows * 4 * d
+    update = k * (d * (28 if wide else 12) + 64) if native or d > 8192 else 0
+    revive = k * (16 * d + 100) if model.unused_threshold > 0 else 0
+    tail = n - plan["pass_rows"]                      # rows the batches drop, labelled at the end
+    closing = 4 * k * d
+    if model.capture_assignments and tail:
+        part = min(tail, chunk)
+        converted = computed if compute is not dtype else 0
+        closing = max(closing, prepare + tail * (stored * d + 20) + part * converted * d
+                      + assign * part // rows + part * 24)
+    return total + max(shuffle, prepare, assign, rank, sums, update, revive, closing) + _BLAS_WORKSPACE
+
+
 def memory_estimate(model, n, dtype, device, *, include_input=True):
     """Upper bound in bytes on the GPU memory ``model.train(x)`` needs.
 
-    ``model`` is an untrained ``Emeans``, or a ``QuantizedEmeans`` with
+    ``model`` is an untrained ``Emeans`` or ``EmeansBalanced``, or a ``QuantizedEmeans`` with
     ``quantizer=None`` or a ``CastQuantizer``, centered or not. The cast need not be
     trained yet: only its dtype and ``center`` count. The model's own settings
     (``k``, ``d``, ``nepochs``, ``batch_size``, ``batch_law``, chunk sizes,
@@ -219,7 +285,13 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     ROCm, then a 25% margin on everything but the input. A centered cast adds the
     FP32 rows it centers and decodes, one assignment chunk at a time. Fitting the cast
     (``CastQuantizer.train``) happens before ``train`` and is not counted. FP8, INT8 and
-    custom quantizers and ``EmeansBalanced`` (a ValueError) and several GPUs are not covered.
+    custom quantizers (a ValueError) and several GPUs are not covered.
+
+    ``EmeansBalanced`` has its own sum (``_balanced_bytes``): it keeps a whole batch of rows and
+    the capacity cap's arrays for the run. It is covered with BF16 or FP16 operands, which FP32
+    rows are converted to where the GPU supports them; FP32 operands raise a ValueError, and so
+    does graph replay (the default on NVIDIA): pass ``cuda_graphs=False``. As for FP16 rows in general,
+    ask with the ``torch.use_deterministic_algorithms`` setting you train with: it changes the batch sums.
 
     The bound is on allocated bytes (``torch.cuda.max_memory_allocated``). PyTorch's
     allocator reserves more than that: leave 25% above the estimate, or 50% with graph replay. Graph replay (the
@@ -239,9 +311,9 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
 
     from .e_means_balanced import EmeansBalanced
 
-    if isinstance(model, EmeansBalanced):
-        raise ValueError("memory_estimate does not cover %s: its GPU memory has not been "
-                         "measured" % type(model).__name__)
+    balanced = isinstance(model, EmeansBalanced)
+    if balanced and type(model) is not EmeansBalanced:
+        raise ValueError("memory_estimate does not cover %s" % type(model).__name__)
     device = torch.device(device)
     named = _as_dtype(dtype)
     dtype = named if named is not None else dtype
@@ -286,6 +358,20 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     if centered and model.spherical and backend == "cute":
         raise RuntimeError("training does not support a spherical centered CastQuantizer with "
                            "CuTe; use assignment_backend='triton' or 'native'")
+    if balanced:
+        from .device_profile import graph_replay_supported
+        from .torch_backend import TritonBackend
+
+        try:
+            TritonBackend(4096).require_training(device)
+        except (RuntimeError, ImportError, ValueError) as error:
+            raise RuntimeError("balanced training on a GPU needs Triton with every "
+                               "assignment_backend: %s" % error) from error
+        if model.cuda_graphs and graph_replay_supported(device):
+            raise ValueError("memory_estimate does not cover EmeansBalanced with graph replay, whose "
+                             "memory pool it cannot bound; use cuda_graphs=False")
+        total = _balanced_bytes(model, n, given, dtype, compute, backend)
+        return int(total * _MARGIN) + (given * d * _element_size(dtype) if include_input else 0)
     law, _ = _resolve_batch_law(model.batch_law, d)
     batch, _ = _resolve_recipe(n, k, model.nepochs, law, model.batch_size, model.alpha0)
     if model.assignment_chunk_size is not None:
@@ -320,6 +406,10 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         # A block's distance tile is still held while the next block's is computed.
         batch_rows += rows * min(k, 2 * model.centroid_chunk_size) * 4
         total += _ADDMM_WORKSPACE
+    if (model.unused_threshold == 0 and cast is None and compute in (torch.float16, torch.bfloat16)
+            and (backend == "native" or (torch.are_deterministic_algorithms_enabled()
+                                         if compute is torch.float16 else not 128 <= d <= 4096))):
+        batch_rows = max(batch_rows, rows * (d * (width + 4) + 32))  # FP32 copy for PyTorch sums
     # TorchBackend.split: 32 bytes per coordinate of the moved centroids, at most half of k.
     update = 16 * k * d
     if (backend == "native" or d > 4096 or dtype in _torch_dtypes()[1]

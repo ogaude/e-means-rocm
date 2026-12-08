@@ -173,11 +173,68 @@ class MemoryEstimateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             memory_estimate(Emeans(8, 4), 0, torch.float32, "cuda:0")
 
-    def test_balanced_is_refused(self):
-        model = EmeansBalanced(8, 4)
-        self.assertEqual(memory_estimate(model, 100, torch.float32, "cpu"), 0)
-        with self.assertRaisesRegex(ValueError, "does not cover EmeansBalanced"):
+    def test_balanced_subclass_is_refused(self):
+        self.assertEqual(memory_estimate(EmeansBalanced(8, 4), 100, torch.float32, "cpu"), 0)
+        model = type("Custom", (EmeansBalanced,), {})(8, 4)
+        with self.assertRaisesRegex(ValueError, "does not cover Custom"):
             memory_estimate(model, 100, torch.float32, "cuda:0")
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_balanced_bound_holds_against_measured_peak(self):
+        # d = 256 and small k at d = 128 also guard the masked search's tiles (LDS) on AMD.
+        for n, d, k, options in ((60_000, 256, 512, {}), (60_000, 128, 16, {}),
+                                 (40_000, 100, 4096, dict(batch_size=8192)),
+                                 (60_000, 64, 256, dict(batch_size=50_000, capture_assignments=False)),
+                                 (60_000, 32, 64, dict(max_points_per_centroid=200))):
+            for dtype in FLOATING:
+                for backend in ("triton", "native"):
+                    with self.subTest(n=n, d=d, k=k, dtype=dtype, backend=backend, **options):
+                        def model():
+                            # The estimate does not count graph replay's memory pool.
+                            return EmeansBalanced(d, k, nepochs=2, assignment_backend=backend,
+                                                  cuda_graphs=False, **options)
+                        generator = torch.Generator("cuda").manual_seed(0)
+                        torch.cuda.empty_cache()
+                        base = torch.cuda.memory_allocated()
+                        x = torch.randn(n, d, device="cuda", generator=generator)
+                        x[: n // 2] *= 0.1  # uneven clusters: the cap moves rows
+                        x = x.to(dtype)
+                        estimate = memory_estimate(model(), n, dtype, "cuda")
+                        torch.cuda.reset_peak_memory_stats()
+                        model().train(x)
+                        peak = torch.cuda.max_memory_allocated() - base
+                        self.assertGreaterEqual(estimate, peak)
+                        del x
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_fp16_bound_holds_in_deterministic_mode(self):
+        # FP16 batch sums then run in PyTorch, with an FP32 copy of the rows.
+        before = torch.are_deterministic_algorithms_enabled()
+        self.addCleanup(torch.use_deterministic_algorithms, before)
+        torch.use_deterministic_algorithms(True)
+        for cls, options in ((EmeansBalanced, dict(cuda_graphs=False)), (Emeans, dict(unused_threshold=0))):
+            with self.subTest(cls=cls.__name__):
+                def model():
+                    return cls(1024, 256, nepochs=2, batch_size=50_000, assignment_backend="triton", **options)
+                torch.cuda.empty_cache()
+                base = torch.cuda.memory_allocated()
+                x = torch.randn(100_000, 1024, device="cuda", dtype=torch.float16)
+                estimate = memory_estimate(model(), len(x), x.dtype, "cuda")
+                torch.cuda.reset_peak_memory_stats()
+                model().train(x)
+                self.assertGreaterEqual(estimate, torch.cuda.max_memory_allocated() - base)
+                del x
+
+    @unittest.skipUnless(triton_gpu(), "Triton GPU required")
+    def test_balanced_refuses_replay_and_missing_triton(self):
+        with mock.patch("faiss.contrib.e_means.device_profile.graph_replay_supported", return_value=True):
+            with self.assertRaisesRegex(ValueError, "cuda_graphs=False"):
+                memory_estimate(EmeansBalanced(8, 4), 1000, torch.float32, "cuda")
+        for backend in ("auto", "native"):
+            model = EmeansBalanced(8, 4, assignment_backend=backend, cuda_graphs=False)
+            with mock.patch.object(TritonBackend, "require_training", side_effect=ImportError("no triton")):
+                with self.assertRaisesRegex(RuntimeError, "[Tt]riton"):
+                    memory_estimate(model, 1000, torch.float32, "cuda")
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_closing_piece_matches_the_kernel(self):
