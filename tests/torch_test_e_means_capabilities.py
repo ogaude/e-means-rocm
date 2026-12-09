@@ -190,7 +190,7 @@ class MemoryEstimateTest(unittest.TestCase):
                 for backend in ("triton", "native"):
                     with self.subTest(n=n, d=d, k=k, dtype=dtype, backend=backend, **options):
                         def model():
-                            # The estimate does not count graph replay's memory pool.
+                            # Graph replay off: the replay default has its own test below.
                             return EmeansBalanced(d, k, nepochs=2, assignment_backend=backend,
                                                   cuda_graphs=False, **options)
                         generator = torch.Generator("cuda").manual_seed(0)
@@ -205,6 +205,45 @@ class MemoryEstimateTest(unittest.TestCase):
                         peak = torch.cuda.max_memory_allocated() - base
                         self.assertGreaterEqual(estimate, peak)
                         del x
+
+    @unittest.skipUnless(triton_gpu() and torch.version.hip, "AMD only: the balanced replay default")
+    def test_balanced_bound_holds_with_replay_default(self):
+        from faiss.contrib.e_means import device_profile as dp
+
+        if dp.device_profile("cuda").family != "rdna4":
+            self.skipTest("replay is the balanced default on RX 9000 only")
+        env = mock.patch.dict("os.environ", {})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(dp.GRAPH_REPLAY_ENV, None)
+        calls = [0]
+        real = torch.cuda.CUDAGraph.replay
+
+        def replay(graph):
+            calls[0] += 1
+            return real(graph)
+
+        for n, d, k, options in ((60_000, 256, 512, {}), (40_000, 100, 4096, dict(batch_size=8192)),
+                                 (60_000, 32, 64, dict(max_points_per_centroid=200))):
+            for dtype in FLOATING:
+                with self.subTest(n=n, d=d, k=k, dtype=dtype, **options):
+                    def model():
+                        return EmeansBalanced(d, k, nepochs=2, assignment_backend="triton", **options)
+                    generator = torch.Generator("cuda").manual_seed(0)
+                    torch.cuda.empty_cache()
+                    base = torch.cuda.memory_allocated()
+                    x = torch.randn(n, d, device="cuda", generator=generator)
+                    x[: n // 2] *= 0.1
+                    x = x.to(dtype)
+                    estimate = memory_estimate(model(), n, dtype, "cuda")
+                    torch.cuda.reset_peak_memory_stats()
+                    calls[0] = 0
+                    with mock.patch.object(torch.cuda.CUDAGraph, "replay", replay):
+                        model().train(x)
+                    peak = torch.cuda.max_memory_allocated() - base
+                    self.assertGreater(calls[0], 0)
+                    self.assertGreaterEqual(estimate, peak)
+                    del x
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
     def test_fp16_bound_holds_in_deterministic_mode(self):
@@ -231,10 +270,30 @@ class MemoryEstimateTest(unittest.TestCase):
                 del x
 
     @unittest.skipUnless(triton_gpu(), "Triton GPU required")
-    def test_balanced_refuses_replay_and_missing_triton(self):
-        with mock.patch("faiss.contrib.e_means.device_profile.graph_replay_supported", return_value=True):
+    def test_balanced_replay_and_missing_triton(self):
+        rule = "faiss.contrib.e_means.device_profile.balanced_graph_replay_supported"
+        from faiss.contrib.e_means import device_profile as dp
+
+        rdna4 = bool(torch.version.hip) and dp.device_profile("cuda").family == "rdna4"
+        triton = EmeansBalanced(8, 4, assignment_backend="triton")
+        with mock.patch(rule, return_value=True):
+            # Replay with the Triton backend is covered on RX 9000 only (same peak as eager);
+            # elsewhere, NVIDIA included, it raises.
+            if rdna4:
+                memory_estimate(triton, 1000, torch.float32, "cuda")
+            else:
+                with self.assertRaisesRegex(ValueError, "cuda_graphs=False"):
+                    memory_estimate(triton, 1000, torch.float32, "cuda")
             with self.assertRaisesRegex(ValueError, "cuda_graphs=False"):
-                memory_estimate(EmeansBalanced(8, 4), 1000, torch.float32, "cuda")
+                memory_estimate(EmeansBalanced(8, 4, assignment_backend="native"), 1000, torch.float32, "cuda")
+            if torch.version.hip:
+                # Another AMD family with the replay forced on: not covered.
+                other = dp.profile_for_arch("gfx942")
+                with mock.patch("faiss.contrib.e_means.device_profile.device_profile", return_value=other):
+                    with self.assertRaisesRegex(ValueError, "cuda_graphs=False"):
+                        memory_estimate(triton, 1000, torch.float32, "cuda")
+        with mock.patch(rule, return_value=False):
+            memory_estimate(EmeansBalanced(8, 4, assignment_backend="native"), 1000, torch.float32, "cuda")
         for backend in ("auto", "native"):
             model = EmeansBalanced(8, 4, assignment_backend=backend, cuda_graphs=False)
             with mock.patch.object(TritonBackend, "require_training", side_effect=ImportError("no triton")):

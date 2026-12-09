@@ -303,13 +303,19 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
   one FP16 run in deterministic mode had been at 0.88×). For FP16 data, ask with the `torch.use_deterministic_algorithms` setting you train with. It is loosest with many centroids, small batches and captured labels, probably
   because few centroids move. It bounds allocated memory, and PyTorch reserves more: with its
   allocator capped at the estimate 138 of 158 settings trained, and all did with 25% more (the `0.8` above). Graph
-  replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm) and CuTe's row workspaces are not
+  replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm for these classes) and CuTe's row workspaces are not
   counted; with replay, 57 of 57 settings trained with 50% more. It comes from the code and these measurements, so leave some room for settings outside them too. FP8,
   INT8 and custom quantizers raise a `ValueError` on a GPU; INT8 and UINT8 rows need `QuantizedEmeans`.
 - `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 230 runs,
   100 of them with settings drawn at random, median 1.14× and 1.01× to 1.89×. In v0.2.14, with the allocator capped at the estimate 81 of 100
-  settings trained, and all did with 25% more. With graph replay (the default on NVIDIA, opt-in on ROCm) it raises a `ValueError`:
-  the peak reached 2.6× the estimate there, so pass `cuda_graphs=False` to get one.
+  settings trained, and all did with 25% more.
+  With graph replay and the Triton backend on RX 9000 (the default there, see below), the formula is the same and was never below the measured
+  peak in 256 runs with the replay default (163 of them replayed: 1.01× to 1.97×); no replayed run peaked higher than the same setting without
+  replay. The graph pool reserves more, though: reserved memory was above the estimate in 108 of the 163, by up to 414 MiB (1.52× at most).
+  With the allocator capped, 59 of the 100 random settings trained at the estimate, 82 with 11% more, 89 with 25% more, 99 with 50% more, and the
+  last one (306,653 × 8, 13,276 clusters, an 89 MiB estimate) with twice the estimate; small estimates need the most room.
+  With graph replay elsewhere (the PyTorch backend or another AMD family with `EMEANS_ROCM_GRAPH_REPLAY=1`, or NVIDIA) it raises a `ValueError`: with the PyTorch
+  backend the peak reached 2.6× the estimate, so pass `cuda_graphs=False` to get one.
 
 
 ### Data too big for memory
@@ -524,9 +530,10 @@ Which implementation your run will use (CuTe, Triton, PyTorch) is automatically 
 
 **More on AMD GPUs.**
 - The CuTe kernels are NVIDIA H100/H200 only; `assignment_backend="cute"` raises an error on AMD.
-- Training uses the plain (eager) loop on AMD, not CUDA-graph replay. Results are the same, only
-  speed differs. Replay works on the RX 9060 XT but gave no measurable speed-up there for the non-balanced classes, so it is
-  opt-in: set `EMEANS_ROCM_GRAPH_REPLAY=1`.
+- `Emeans`, `QuantizedEmeans` and their distributed classes train with the plain (eager) loop on AMD, not CUDA-graph replay. Results are the same, only
+  speed differs. Replay works on the RX 9060 XT but gave no measurable speed-up there for these classes, so it is
+  opt-in: set `EMEANS_ROCM_GRAPH_REPLAY=1`. `EmeansBalanced` replays by default with the Triton backend on RX 9000 (below).
+  `EMEANS_ROCM_GRAPH_REPLAY=1` turns replay on for every class and backend that supports it (`DistributedEmeansBalanced` never replays), and any other non-empty value (`0`) turns it off; empty counts as unset.
 - Fast kernel launch (v0.2.9; Triton 3.9 since v0.2.11): on ROCm with Triton 3.8.x or 3.9.x, the per-step Triton kernels are
   launched through their cached compiled kernel instead of Triton's per-launch argument
   specialization (7.4 µs instead of 9.1 µs per launch in a tight loop, 16-17 µs instead of
@@ -786,8 +793,9 @@ On a GPU, balanced training needs Triton, also with `assignment_backend="native"
   With fewer passes the balanced clusters are also less even: the largest is 1.10 to 1.20 times the average with 5 passes and 1.04 to 1.06 with 25.
 - On synthetic data, over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
 - Since v0.2.15, runs repeat bit for bit (centroids, labels, bias and `obj`) in every case tested: one result in 10 runs in each of 32 cases, at d = 64 to 9,000 and batches of 512 to 65,536 rows, with FP16 and BF16 data, on the Triton and PyTorch backends. Batches above 2^24 rows use FP64 sums in no fixed order. In v0.2.14, the same runs differed every time in 30 of the 32 cases; BF16 at d = 128 and 768 on Triton repeated. With `torch.use_deterministic_algorithms(True)`, FP16 runs on both backends and BF16 runs on the PyTorch one repeated before v0.2.15 too, on easier data at d up to 768.
-- Graph replay is off on ROCm, whatever `cuda_graphs` says, unless `EMEANS_ROCM_GRAPH_REPLAY=1` is set.
-- `memory_estimate` covers it, except with graph replay (see above).
+- Graph replay is on by default with the Triton backend on RX 9000 (gfx120x; measured on gfx1200 only): in 12 cases (FP32 converted to BF16 and FP16, 20k to 1M rows, d = 32 to 768, 7 alternating rounds in fresh processes) training took 0.27× to 0.99× of the eager time, with bit-identical results and the same peak memory to within 1 MiB.
+  The PyTorch backend stays eager (0.38× to 0.99× of the time in 3 cases, but a peak 336 MiB higher). Other AMD families stay eager. `cuda_graphs=False` or `EMEANS_ROCM_GRAPH_REPLAY=0` turns replay off; `EMEANS_ROCM_GRAPH_REPLAY=1` turns it on on every AMD GPU and backend, but `memory_estimate` covers replay only with Triton on RX 9000.
+- `memory_estimate` covers it, also with the replay default, not with replay on the PyTorch backend (see above).
 - Other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
 
 On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer; with an older version it raises an error that says so.
@@ -834,7 +842,7 @@ centroids = model.finalize()
 | `donor_rule` | `"proportional"` | Which live cluster a split takes: drawn in proportion to usage, or `"largest"` (the most used clusters first) |
 | `split_eps` | `1e-4` | Size of the split's relative perturbation (faiss's multiplicative split) |
 | `alpha_min_factor` | `0.0` | Floor of the centroid step's cosine schedule, as a fraction of `alpha0`: 0 anneals it to zero (plain e-means stops at 0.1) |
-| `cuda_graphs` | `True` | On a GPU with 16-bit data, replays each kind of step as one CUDA graph (`EmeansBalanced` only; on ROCm also needs `EMEANS_ROCM_GRAPH_REPLAY=1`) |
+| `cuda_graphs` | `True` | On a GPU with 16-bit data, replays each kind of step as one CUDA graph (`EmeansBalanced` only; on ROCm by default with the Triton backend on RX 9000, elsewhere with `EMEANS_ROCM_GRAPH_REPLAY=1`) |
 
 The other arguments (`d`, `k`, `batch_size`, `alpha0`, `seed`, `verbose`, `max_points_per_centroid`, `assignment_chunk_size`, `centroid_chunk_size`, `assignment_backend`, `capture_assignments`) mean the same as for `Emeans`. `NumpyEmeansBalanced` has no `centroid_chunk_size`, `assignment_backend` or `cuda_graphs`.
 

@@ -40,7 +40,7 @@ from .balanced_recipe import (
     _check_balanced_batch, _check_balanced_epoch,
     cosine_scale, cap_rows, resolve_balanced_recipe, split_epochs,
 )
-from .device_profile import amd_triton_supported, graph_replay_supported
+from .device_profile import amd_triton_supported, balanced_graph_replay_supported
 from .e_means_torch import Emeans, _torch_generator
 from .torch_backend import TorchBackend, TritonBackend
 
@@ -430,7 +430,8 @@ class EmeansBalanced(Emeans):
     On CUDA with 16-bit operands a step never waits for the GPU (the repair
     rounds read their row count on the device), and ``cuda_graphs=True``
     replays each kind of step (training, training with the revival check,
-    polish) as one CUDA graph.
+    polish) as one CUDA graph. On ROCm it does so by default only with the Triton
+    backend on RX 9000 (device_profile.balanced_graph_replay_supported).
 
     Training returns the last pass's capped, biased labels; dropped tail rows
     take the final biased routing, and rows outside a training subset keep -1.
@@ -1193,8 +1194,12 @@ class EmeansBalanced(Emeans):
         kind = (training, revive, json.dumps(self._cap_plan, sort_keys=True))
         first_polish = step == self.recipe["train_steps"]
         exact = -1 in self._cap_plan["bucket"]
-        # ROCm: capture and replay are opt-in (device_profile.graph_replay_supported).
-        use_graphs = self.cuda_graphs and graph_replay_supported(state["rows"].device)
+        # ROCm: replay by default only with Triton on RDNA4 (device_profile.balanced_graph_replay_supported).
+        # Decided once per run, so the environment cannot switch it between batches.
+        if execution.get("replay") is None:
+            execution["replay"] = self.cuda_graphs and balanced_graph_replay_supported(
+                state["rows"].device, self._execution_backend.name)
+        use_graphs = execution["replay"]
         if (not use_graphs or exact or step == 0 or first_polish or kind not in graphs):
             if use_graphs and step > 0 and not first_polish and not exact:
                 graphs[kind] = None

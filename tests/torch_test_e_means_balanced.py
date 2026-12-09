@@ -5,6 +5,7 @@
 
 import importlib.util
 import itertools
+import os
 import unittest
 from unittest import mock
 import torch
@@ -228,3 +229,27 @@ class TestBalancedGPU(unittest.TestCase):
             EmeansBalanced(2, 2, nepochs=1, polish_epochs=0, batch_size=4).train(
                 torch.zeros(4, 2, device="cuda", dtype=torch.int8)
             )
+
+    @unittest.skipUnless(REDUCED_GPU and torch.version.hip, "AMD only: the replay default")
+    def test_replay_default_on_rocm(self):
+        from faiss.contrib.e_means import device_profile as dp
+
+        rows = _blobs(20000, 16, 32, 3, "cuda")
+        rdna4 = dp.device_profile(rows.device).family == "rdna4"
+        real = torch.cuda.CUDAGraph.replay
+        for backend, value in itertools.product(("triton", "native"), (None, "0", "1")):
+            with self.subTest(backend=backend, env=value):
+                calls = [0]
+
+                def replay(graph):
+                    calls[0] += 1
+                    return real(graph)
+
+                env = {} if value is None else {dp.GRAPH_REPLAY_ENV: value}
+                with mock.patch.dict("os.environ", env), \
+                     mock.patch.object(torch.cuda.CUDAGraph, "replay", replay):
+                    if value is None:
+                        os.environ.pop(dp.GRAPH_REPLAY_ENV, None)
+                    EmeansBalanced(16, 32, nepochs=2, assignment_backend=backend).train(rows)
+                expected = value == "1" or (value is None and backend == "triton" and rdna4)
+                self.assertEqual(calls[0] > 0, expected)

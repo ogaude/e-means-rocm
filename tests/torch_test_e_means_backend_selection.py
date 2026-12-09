@@ -257,6 +257,50 @@ class GraphReplayPolicyTest(unittest.TestCase):
             self.assertFalse(model._replay_eligible(x))
 
 
+
+class BalancedGraphReplayPolicyTest(unittest.TestCase):
+    """EmeansBalanced: replay by default only with Triton on RDNA4; the env var overrides."""
+
+    @staticmethod
+    def _unset():
+        env = mock.patch.dict("os.environ", {}, clear=False)
+        values = env.start()
+        values.pop(dp.GRAPH_REPLAY_ENV, None)
+        return env
+
+    def test_nvidia_always_allows_replay(self):
+        with nvidia((9, 0)), mock.patch.dict("os.environ", {dp.GRAPH_REPLAY_ENV: "0"}):
+            for backend in ("triton", "native", "cute"):
+                self.assertTrue(dp.balanced_graph_replay_supported(X.device, backend))
+
+    def test_rocm_default(self):
+        env = self._unset()
+        try:
+            for arch in ("gfx1200", "gfx1201"):
+                with amd(arch):
+                    self.assertTrue(dp.balanced_graph_replay_supported(X.device, "triton"))
+                    self.assertFalse(dp.balanced_graph_replay_supported(X.device, "native"))
+                    # Plain Emeans keeps the eager default on the same GPU.
+                    self.assertFalse(dp.graph_replay_supported(X.device))
+            for arch in ("gfx942", "gfx950", "gfx1100", "gfx1151", "gfx90a"):
+                with amd(arch):
+                    self.assertFalse(dp.balanced_graph_replay_supported(X.device, "triton"), arch)
+        finally:
+            env.stop()
+
+    def test_rocm_env_overrides(self):
+        for arch in ("gfx1200", "gfx942"):
+            with amd(arch):
+                for backend in ("triton", "native"):
+                    with mock.patch.dict("os.environ", {dp.GRAPH_REPLAY_ENV: "1"}):
+                        self.assertTrue(dp.balanced_graph_replay_supported(X.device, backend))
+                    with mock.patch.dict("os.environ", {dp.GRAPH_REPLAY_ENV: "0"}):
+                        self.assertFalse(dp.balanced_graph_replay_supported(X.device, backend))
+        with amd("gfx1200"), mock.patch.dict("os.environ", {dp.GRAPH_REPLAY_ENV: ""}):
+            # An empty value counts as unset.
+            self.assertTrue(dp.balanced_graph_replay_supported(X.device, "triton"))
+
+
 class SplitKSelectionTest(unittest.TestCase):
     """Split-K choice: NVIDIA keeps _use_split_k; rdna4 caps it at 8 row blocks."""
 

@@ -214,8 +214,12 @@ The split-K choice (below) does not affect training, whose batches are large.
   gives the same E4M3 code through Triton's conversion as through
   `tensor.to(torch.float8_e4m3fn)` (an opt-in test, `EMEANS_EXHAUSTIVE_TESTS=1`; the default run
   samples), and so do the scaled and affine encodes through a quantizer.
-- **Graph replay brings no speed-up on this card** for the non-balanced classes (0.94× and 1.00×), so training runs eagerly
+- **Graph replay brings no speed-up on this card** for the non-balanced classes (0.94× and 1.00×), so they train eagerly
   by default on ROCm; replay is verified and available with `EMEANS_ROCM_GRAPH_REPLAY=1`.
+- **Graph replay speeds up balanced training with Triton** on this card: 0.27× to 0.99× of the eager time in 12 cases, bit-identical
+  results, same peak memory to within 1 MiB, so `EmeansBalanced` replays by default with the Triton backend on RX 9000 (gfx120x; only
+  gfx1200 measured). The graph pool reserves more memory: leave 50% above `memory_estimate` (99 of 100 capped settings trained; one with
+  an 89 MiB estimate needed twice).
 - **Pitfalls for AMD code in general:** on ROCm `torch.cuda.get_device_capability()` returns gfx
   numbers ((12, 0) here), so a bare `>= (8, 0)` check silently matches AMD;
   `multi_processor_count` is 16 here because RDNA counts work-group processors (two CUs each);
@@ -241,7 +245,7 @@ of its Triton tests are skipped on ROCm.
 | Tuning | Per-family settings in `triton_assignment.py`, tuned on RDNA4: `_AMD_DIRECT_CONFIGS` (FP32, FP16/BF16, FP8), `_AMD_INT8_CONFIGS` with `_AMD_INT8_SMALL_CONFIGS` (batches up to 4,096 rows; 2,048 at d = 256), `_AMD_SPLIT_K_MAX_ROW_BLOCKS`, and since v0.2.6 `_AMD_DIRECT_SECOND_CONFIGS` / `_AMD_INT8_SECOND_CONFIGS` for launches that also return the second-nearest distance. gfx950 gets a cap to fit 64 KiB of LDS (`_AMD_DIRECT_CONFIGS["cdna4"]`, `_AMD_SPLIT_K_STAGES`). Other families keep the NVIDIA-fitted settings; `_direct_config` is the one place the launcher's choice is made. Gains are under Results. |
 | Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`; v0.2.14: also `EmeansBalanced`). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
 | Upstream sync (v0.2.13) | faiss v1.16.1: balanced kernel launches set `enable_fp_fusion` explicitly, balanced graph replay is opt-in on ROCm, `memory_estimate` refuses `EmeansBalanced` (v0.2.14 covers it, with graph replay off), and its FP16/BF16 tests also run on AMD. |
-| Graph replay | Training uses the eager loop on ROCm (same results, only speed differs); `EMEANS_ROCM_GRAPH_REPLAY=1` opts in to replay. |
+| Graph replay | Training uses the eager loop on ROCm (same results, only speed differs), except `EmeansBalanced` with the Triton backend on RX 9000, which replays by default; `EMEANS_ROCM_GRAPH_REPLAY=1` turns replay on for every class that supports it (not `DistributedEmeansBalanced`), `=0` off. |
 | Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included.  |
 
 Supported data per GPU and the converters are in the kernel table of the

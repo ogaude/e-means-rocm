@@ -294,14 +294,17 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
 
     ``EmeansBalanced`` has its own sum (``_balanced_bytes``): it keeps a whole batch of rows and
     the capacity cap's arrays for the run. It is covered with BF16 or FP16 operands, which FP32
-    rows are converted to where the GPU supports them; FP32 operands raise a ValueError, and so
-    does graph replay (the default on NVIDIA): pass ``cuda_graphs=False``. As for FP16 rows in general,
+    rows are converted to where the GPU supports them; FP32 operands raise a ValueError. Graph replay
+    is covered with the Triton backend on RX 9000 (gfx120x), where it is the default: the allocated peak
+    is the eager one, but the graph pool reserves more, so leave 50% above the estimate there (99 of 100
+    capped settings trained; one with an 89 MiB estimate needed twice). Graph replay elsewhere (NVIDIA,
+    where it is the default, or the PyTorch backend) raises a ValueError: pass ``cuda_graphs=False``. As for FP16 rows in general,
     ask with the ``torch.use_deterministic_algorithms`` setting you train with: it changes the batch sums
     (not those of balanced training on AMD GPUs).
 
     The bound is on allocated bytes (``torch.cuda.max_memory_allocated``). PyTorch's
     allocator reserves more than that: leave 25% above the estimate, or 50% with graph replay. Graph replay (the
-    default on NVIDIA, opt-in on ROCm) keeps its own memory pool and CuTe its row
+    default on NVIDIA and for EmeansBalanced with Triton on RX 9000, otherwise opt-in on ROCm) keeps its own memory pool and CuTe its row
     workspaces; neither is counted. Returns 0 for a CPU device, also without
     PyTorch installed. Raises a RuntimeError where training would refuse the
     representation, including "not supported: torch is not installed" for a GPU device.
@@ -365,7 +368,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         raise RuntimeError("training does not support a spherical centered CastQuantizer with "
                            "CuTe; use assignment_backend='triton' or 'native'")
     if balanced:
-        from .device_profile import graph_replay_supported
+        from .device_profile import balanced_graph_replay_supported, device_profile, is_rocm
         from .torch_backend import TritonBackend
 
         try:
@@ -373,9 +376,12 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
         except (RuntimeError, ImportError, ValueError) as error:
             raise RuntimeError("balanced training on a GPU needs Triton with every "
                                "assignment_backend: %s" % error) from error
-        if model.cuda_graphs and graph_replay_supported(device):
-            raise ValueError("memory_estimate does not cover EmeansBalanced with graph replay, whose "
-                             "memory pool it cannot bound; use cuda_graphs=False")
+        # Replay with Triton on RDNA4 keeps the eager peak (measured on gfx1200); elsewhere the
+        # graph pool is not bounded by the formula.
+        if (model.cuda_graphs and balanced_graph_replay_supported(device, backend)
+                and not (is_rocm() and backend == "triton" and device_profile(device).family == "rdna4")):
+            raise ValueError("memory_estimate does not cover EmeansBalanced with graph replay here "
+                             "(only with the Triton backend on RX 9000); use cuda_graphs=False")
         total = _balanced_bytes(model, n, given, dtype, compute, backend, device)
         return int(total * _MARGIN) + (given * d * _element_size(dtype) if include_input else 0)
     law, _ = _resolve_batch_law(model.batch_law, d)

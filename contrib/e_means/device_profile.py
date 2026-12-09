@@ -199,8 +199,9 @@ GRAPH_REPLAY_ENV = "EMEANS_ROCM_GRAPH_REPLAY"
 
 
 def graph_replay_supported(device):
-    """Whether training may use CUDA-graph capture and replay on this device.
+    """Whether Emeans and QuantizedEmeans training may use CUDA-graph capture and replay.
 
+    EmeansBalanced has its own rule (balanced_graph_replay_supported).
     NVIDIA: always, as upstream. ROCm: off by default; set EMEANS_ROCM_GRAPH_REPLAY=1
     to opt in. With replay off, training runs the existing eager loop, which gives
     identical results. Verified on gfx1200 (RX 9060 XT, ROCm 10.1): capture and replay
@@ -213,6 +214,27 @@ def graph_replay_supported(device):
     import os
 
     return os.environ.get(GRAPH_REPLAY_ENV, "0") == "1"
+
+
+def balanced_graph_replay_supported(device, backend):
+    """Whether EmeansBalanced training may use graph capture and replay.
+
+    ``backend`` is the resolved assignment backend name ("triton", "native", "cute").
+    NVIDIA: always, as upstream. ROCm: EMEANS_ROCM_GRAPH_REPLAY=1 forces replay on and
+    any other non-empty value forces it off. Unset or empty, replay is on only with the Triton backend
+    on an RDNA4 GPU (RX 9000, gfx120x). Measured on gfx1200 (RX 9060 XT, ROCm 10.1,
+    Triton 3.8), 12 cases: 0.27x to 0.99x of the eager time, bit-identical results and
+    the same peak memory to within 1 MiB. The other RDNA4 chips were not measured. The
+    PyTorch backend stays eager: its peak was 336 MiB higher with replay in its 3 cases.
+    """
+    if not is_rocm():
+        return True
+    import os
+
+    value = os.environ.get(GRAPH_REPLAY_ENV)
+    if value is not None and value != "":
+        return value == "1"
+    return backend == "triton" and device_profile(device).family == "rdna4"
 
 
 def device_profile(device):
