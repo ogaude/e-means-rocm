@@ -597,11 +597,16 @@ class Emeans(_EmeansBase):
         return (removal <= 0) | (removal < _REMOVAL_THRESHOLD * torch.where(removal[-1].isnan(), float("nan"), median))
 
     def _removal_check_graph(self):
-        """Run ``_removal_check`` as one CUDA graph per check."""
+        """Run ``_removal_check`` as one CUDA graph per check (on ROCm only with replay on)."""
         if self._check_graph is None:
             device = self._usage.device
             self._check_splits = torch.zeros((), dtype=torch.int64, device=device)
             self._removal_check()  # Also compiles the kernels before capture.
+            if not graph_replay_supported(device):
+                # ROCm: no capture unless EMEANS_ROCM_GRAPH_REPLAY=1, as for the training steps.
+                self._check_graph = False
+                self._invalidate_readout()
+                return None, None
             pairs = self._check_pairs  # This check's pairs; the capture's are its replays'.
             try:
                 entry = self._capture_graph(self._removal_check, backend_capture=False)

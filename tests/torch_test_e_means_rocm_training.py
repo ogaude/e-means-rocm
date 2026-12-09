@@ -317,3 +317,38 @@ class TestSphericalCenteredCast(unittest.TestCase):
                                new_callable=mock.PropertyMock, return_value="cute"):
             with self.assertRaisesRegex(ValueError, "centered CastQuantizer requires"):
                 model._prepare_torch_assignment(model._centroids)
+
+
+@unittest.skipUnless(amd_triton_gpu(), "AMD only: the eager default of plain Emeans")
+class TestRocmPlainEmeansEager(unittest.TestCase):
+    """With EMEANS_ROCM_GRAPH_REPLAY unset, plain Emeans captures no CUDA graph on ROCm,
+    revival's removal check included; =1 replays, with the same results."""
+
+    def _train(self, value):
+        from faiss.contrib.e_means import device_profile as dp
+
+        calls = [0]
+        real = torch.cuda.CUDAGraph.replay
+
+        def replay(graph):
+            calls[0] += 1
+            return real(graph)
+
+        env = {} if value is None else {dp.GRAPH_REPLAY_ENV: value}
+        g = torch.Generator("cuda").manual_seed(0)
+        x = torch.randn(60_000, 32, device="cuda", generator=g)
+        x[: 30_000] *= 0.1
+        with mock.patch.dict("os.environ", env), \
+             mock.patch.object(torch.cuda.CUDAGraph, "replay", replay):
+            if value is None:
+                os.environ.pop(dp.GRAPH_REPLAY_ENV, None)
+            centroids, labels = Emeans(32, 256, nepochs=5).train(x)
+        return calls[0], centroids, labels
+
+    def test_no_graph_by_default(self):
+        eager, c0, l0 = self._train(None)
+        replayed, c1, l1 = self._train("1")
+        self.assertEqual(eager, 0)
+        self.assertGreater(replayed, 0)
+        self.assertTrue(torch.equal(c0, c1))
+        self.assertTrue(torch.equal(l0, l1))
