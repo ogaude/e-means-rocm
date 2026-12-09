@@ -8,7 +8,9 @@ Training speeds in v0.2.6 to v0.2.9 use one benchmark unless an entry says other
 on an RX 9060 XT, on random FP32 data converted to each format (INT8 and FP8 encoded before timing), at three shapes:
 200k × 64 with 1,024 centroids, 1M × 128 with 4,096 and 4M × 128 with 16,384.
 
-## Unreleased
+## v0.2.16 (2026-12-09)
+
+Tag `e-means-rocm-v0.2.16`.
 
 **Summary:** `EmeansBalanced` is no longer experimental on RX 9000 GPUs (tested on an RX 9060 XT); it stays experimental (untested, compile checks only) on the other AMD families. On RX 9000 it replays its training steps as CUDA graphs by default with the Triton backend: 0.27× to 0.99× of the eager training time on an RX 9060 XT, with bit-identical results. `memory_estimate` covers it.
 
@@ -22,12 +24,12 @@ With torch 2.15 and Triton 3.9, the same 15 cases: 0.27× to 0.99× with Triton,
 Repeatability with the replay default, on both stacks, 8 passes: 10 runs in fresh processes in each of 12 cases (60k × 32, 200k × 128, 100k × 768 and 1M × 64 with 65,536-row batches; FP32, FP16 and BF16) gave one result each, equal to that of 2 eager runs (centroids, labels, bias and `obj`).
 `memory_estimate` with the replay default: never below the measured peak in 256 runs (56 chosen and 200 random settings); the 163 runs that replayed were at 1.01× to 1.97×, and none peaked higher than the same setting measured without replay in v0.2.14.
 With the allocator capped at the estimate times 1, 1.11, 1.25, 1.5 and 2, 59, 82, 89, 99 and 100 of 100 random settings trained (81, 94, 100, 100 and 100 without replay in v0.2.14); the only one that needed twice the estimate is 306,653 × 8 with 13,276 clusters (an 89 MiB estimate).
+Tests on gfx1200 with faiss-cpu 1.16.1: 304 passed and 32 skipped, 306 and 30 with `EMEANS_ROCM_GRAPH_REPLAY=1`, 304 and 32 on Triton 3.9 with every fast launch checked, 205 and 131 with the GPU hidden; the balanced and `memory_estimate` tests with `EMEANS_ROCM_GRAPH_REPLAY=0`: 41 passed.
 
 *Hypotheses.* Replay saves the launch overhead of each step, which matters less as each step's work grows (batch rows × d): the gain fell to 0.99× at 900k × 768 with 16,384-row batches, although it does not follow batch size alone. The graph pool holds memory that the eager loop would free and reuse, so reserved memory grows while the allocated peak does not; small estimates suffer most because the pool's segments do not shrink with them.
 
 *Known issues and untested paths.* The "experimental" label is dropped for RX 9000 only: the other AMD families have compile checks only, `DistributedEmeansBalanced` is untested on AMD, and batches above 2^24 rows are not guaranteed to repeat. Only gfx1200 was measured; the other RX 9000 chips (gfx1201) are untested, for replay and for everything else. `memory_estimate` was measured with Triton 3.8 only. `memory_estimate` bounds allocated memory, not reserved: leave 50% above it with replay (99 of 100 capped settings), more for estimates of about 100 MiB.
 
-Tests on gfx1200 with faiss-cpu 1.16.1: 304 passed and 32 skipped, 306 and 30 with `EMEANS_ROCM_GRAPH_REPLAY=1`, 304 and 32 on Triton 3.9 with every fast launch checked, 205 and 131 with the GPU hidden; the balanced and `memory_estimate` tests with `EMEANS_ROCM_GRAPH_REPLAY=0`: 41 passed.
 
 ## v0.2.15 (2026-12-08)
 

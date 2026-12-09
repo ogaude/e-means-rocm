@@ -8,13 +8,14 @@ E-means needs only a few passes over the data. On four sets of real text embeddi
 0.55% to 1.27% lower held-out loss than faiss's k-means with 25 iterations (medians of 3 or 5 seeds, one k-means run at 900k rows;
 [table and method](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md#balanced-e-means)).
 
-> **Status: v0.2.15 released (tag `e-means-rocm-v0.2.15`) for RX 9000 (gfx1200), installable with
+> **Status: v0.2.16 released (tag `e-means-rocm-v0.2.16`) for RX 9000 (gfx1200), installable with
 > `pip install emeans-rocm`; synced with upstream faiss v1.16.1. MI300X follows in v0.3.**
 > On an RX 9060 XT (gfx1200, ROCm 10.1) the default `Emeans(d, k).train(x)` uses Triton, every
 > data format trains (FP32, FP16, BF16; INT8/UINT8 and FP8 through `QuantizedEmeans`), the whole e-means test suite passes,
 > and the rewritten kernels match PyTorch bit for bit in the numerics tests. Triton is 2.7× to 15× faster than
 > PyTorch for BF16; FP16 is the fastest format here at 200k rows and INT8 at 1M and 4M rows
-> (INT8 trains at 0.91× to 1.60× of BF16's speed, FP8 at 0.90× to 1.30×; see Results). MI300X
+> (INT8 trains at 0.91× to 1.60× of BF16's speed, FP8 at 0.90× to 1.30×; see Results). Balanced e-means
+> (`EmeansBalanced`) is supported on RX 9000 since v0.2.16. MI300X
 > (gfx942) is planned for v0.3; MI350 (gfx950) and RX 7000 (gfx11xx) are compile-checked only.
 > **NVIDIA has not been re-run on hardware** (see Known limitations).
 
@@ -243,7 +244,7 @@ of its Triton tests are skipped on ROCm.
 | FP8 (v0.2) | FP8 (E4M3) assignment on the families with a native E4M3 matrix instruction, gfx950 and gfx120x. The scaled split's NVIDIA-only `libdevice.ldexp` is replaced on AMD by an exact power-of-two multiply (bit-identical to `torch.ldexp`). gfx942 and gfx11xx refuse FP8 with an error. |
 | Upstream sync (v0.2.6) | faiss `b14b3d69` brought new PTX (revival statistics, the FP64 split step), now plain Triton arithmetic with fusion off (bit-equal to PyTorch on gfx1200); 12 new kernels checked for LDS (`tools/rocm_probe/lds_sweep.py`); an NVIDIA "SM90" batch-sum rule that also matched CDNA no longer does; NumPy fallbacks for three faiss C++ helpers missing from faiss-cpu 1.16.0; INT8/FP8 revival statistics in the fused Triton kernel, codes decoded there, instead of PyTorch scatter-adds. |
 | Tuning | Per-family settings in `triton_assignment.py`, tuned on RDNA4: `_AMD_DIRECT_CONFIGS` (FP32, FP16/BF16, FP8), `_AMD_INT8_CONFIGS` with `_AMD_INT8_SMALL_CONFIGS` (batches up to 4,096 rows; 2,048 at d = 256), `_AMD_SPLIT_K_MAX_ROW_BLOCKS`, and since v0.2.6 `_AMD_DIRECT_SECOND_CONFIGS` / `_AMD_INT8_SECOND_CONFIGS` for launches that also return the second-nearest distance. gfx950 gets a cap to fit 64 KiB of LDS (`_AMD_DIRECT_CONFIGS["cdna4"]`, `_AMD_SPLIT_K_STAGES`). Other families keep the NVIDIA-fitted settings; `_direct_config` is the one place the launcher's choice is made. Gains are under Results. |
-| Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`; v0.2.14: also `EmeansBalanced`; unreleased: also with its replay default on RX 9000). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
+| Pre-flight checks (v0.2.2) | New `capabilities.py`: `supported(device, dtype, ...)` names the backend training would use, or `None` (`explain=True` adds the reason; v0.2.5: answers without torch installed); `memory_estimate(model, n, dtype, device)` bounds the GPU memory of `train` (v0.2.12: also with a `CastQuantizer`; v0.2.14: also `EmeansBalanced`; v0.2.16: also with its replay default on RX 9000). New `check_finite=True` on `Emeans`/`QuantizedEmeans` raises on NaN or infinite input. Upstream has none of these. |
 | Upstream sync (v0.2.13) | faiss v1.16.1: balanced kernel launches set `enable_fp_fusion` explicitly, balanced graph replay is opt-in on ROCm and `memory_estimate` refuses `EmeansBalanced` (both the v0.2.13 state; see the next row and Pre-flight checks for today), and its FP16/BF16 tests also run on AMD. |
 | Graph replay | Training uses the eager loop on ROCm (same results, only speed differs), except `EmeansBalanced` with the Triton backend on RX 9000, which replays by default; `EMEANS_ROCM_GRAPH_REPLAY=1` turns replay on for every class that supports it (not `DistributedEmeansBalanced`), `=0` off. |
 | Tests | Vendor-aware skips replace the ROCm skips; INT8 and FP8 tests run on AMD. New GPU-free tests: no inline assembly and `.rn` arithmetic (four AMD targets plus sm90), NVIDIA-only features fenced off, LDS fit of every launch configuration on four AMD targets, pinned launch configurations (NVIDIA unchanged), rule boundaries. New GPU tests: bit-level checks against PyTorch, the FP8 encodes included.  |
@@ -404,7 +405,7 @@ GitHub Actions has no GPU, so CI runs the GPU-free part of the suite; GPU runs s
 
 ## Releases
 
-The latest release is v0.2.15: balanced e-means repeats bit for bit in every case tested on an RX 9060 XT and is tested on real embeddings. Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
+The latest release is v0.2.16: balanced e-means is supported on RX 9000 GPUs and replays its training steps as CUDA graphs by default there (0.27× to 0.99× of the eager training time on an RX 9060 XT, same results). Every release is in the [changelog](https://github.com/ogaude/e-means-rocm/blob/main/CHANGELOG.md).
 
 ## Roadmap
 
