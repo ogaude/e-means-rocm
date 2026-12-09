@@ -298,7 +298,7 @@ def memory_estimate(model, n, dtype, device, *, include_input=True):
     is covered with the Triton backend on RX 9000 (gfx120x), where it is the default: the allocated peak
     is the eager one, but the graph pool reserves more, so leave 50% above the estimate there (99 of 100
     capped settings trained; one with an 89 MiB estimate needed twice). Graph replay elsewhere (NVIDIA,
-    where it is the default, or the PyTorch backend) raises a ValueError: pass ``cuda_graphs=False``. As for FP16 rows in general,
+    where it is the default, the PyTorch backend, or another AMD family with EMEANS_ROCM_GRAPH_REPLAY=1) raises a ValueError: pass ``cuda_graphs=False``. As for FP16 rows in general,
     ask with the ``torch.use_deterministic_algorithms`` setting you train with: it changes the batch sums
     (not those of balanced training on AMD GPUs).
 

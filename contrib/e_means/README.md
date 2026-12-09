@@ -306,7 +306,7 @@ if memory_estimate(em, len(x), torch.float32, "cuda") < 0.8 * free:   # PyTorch 
   replay's memory pool (replay is the default on NVIDIA, opt-in on ROCm for these classes) and CuTe's row workspaces are not
   counted; with replay, 57 of 57 settings trained with 50% more. It comes from the code and these measurements, so leave some room for settings outside them too. FP8,
   INT8 and custom quantizers raise a `ValueError` on a GPU; INT8 and UINT8 rows need `QuantizedEmeans`.
-- `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 230 runs,
+- `memory_estimate` also covers `EmeansBalanced` (synthetic data, RX 9060 XT, graph replay off): never below the measured peak in 232 runs,
   100 of them with settings drawn at random, median 1.14× and 1.01× to 1.89×. In v0.2.14, with the allocator capped at the estimate 81 of 100
   settings trained, and all did with 25% more.
   With graph replay and the Triton backend on RX 9000 (the default there, see below), the formula is the same and was never below the measured
@@ -758,7 +758,7 @@ from faiss.contrib.e_means import NumpyEmeansBalanced, EmeansBalanced
 em = NumpyEmeansBalanced(64, 1024)          # only d and k: the recipe below
 centroids, labels = em.train(x)             # x: float32 NumPy array (n, 64)
 
-# On a GPU, with PyTorch tensors (Triton or CuTe kernels, CUDA graphs; on AMD Triton, graphs opt-in)
+# On a GPU, with PyTorch tensors (Triton or CuTe kernels, CUDA graphs; on AMD, by default only for EmeansBalanced with Triton on RX 9000)
 em = EmeansBalanced(64, 1024)
 centroids, labels = em.train(xg)            # xg: tensor on the GPU
 distances, labels = em.assign(xg)           # balanced routing: the bias is kept
@@ -768,7 +768,7 @@ print(em.bias.shape)                        # one bias per cluster
 
 On a GPU, balanced training needs Triton, also with `assignment_backend="native"`. It accepts FP32 data (converted to BF16), FP16 and BF16, and refuses other types. The NumPy and CPU PyTorch classes have no such requirement.
 
-**Experimental on AMD GPUs.** `EmeansBalanced` was checked on one card, an RX 9060 XT (RX 9000 family), with synthetic data and text embeddings:
+**On AMD GPUs.** `EmeansBalanced` is supported on RX 9000 (gfx120x) and was checked on one card of that family, an RX 9060 XT (gfx1200), with synthetic data and text embeddings. On the other AMD families (MI300, MI350, RX 7000) it stays experimental (untested, compile checks only), and so does `DistributedEmeansBalanced` on AMD GPUs.
 
 - It trains with FP32 (converted to BF16), FP16 and BF16 data, on the Triton and PyTorch assignment backends.
 - On real text embeddings (v0.2.15) it matches `NumpyEmeansBalanced`: the same rows, seeds and default settings (25 passes), 5 seeds per row of the table and 3 at 900k (3 at 300k too for the `Emeans` column). The 18k rows are bge-small-en-v1.5 embeddings of book passages, about a fifth of which overlap another one, so its held-out rows are not independent of the training rows; the others are Cohere embeddings of Wikipedia. The loss is the mean squared distance on held-out rows (1,908 at 18k, 50,000 elsewhere) with the balanced labels, against the CPU class: the median of the seeds, then the range over single seeds. GPU loss and time are those of FP32 data (converted to BF16).
@@ -792,11 +792,11 @@ On a GPU, balanced training needs Triton, also with `assignment_backend="native"
 
   With fewer passes the balanced clusters are also less even: the largest is 1.10 to 1.20 times the average with 5 passes and 1.04 to 1.06 with 25.
 - On synthetic data, over 5 seeds at 60k × 32 (256 clusters) and 200k × 128 (1,024 clusters), its median loss was within 1.2% of `NumpyEmeansBalanced` (single seeds vary more), with a similar balance (largest cluster 1.3 to 1.4 times the average).
-- Since v0.2.15, runs repeat bit for bit (centroids, labels, bias and `obj`) in every case tested: one result in 10 runs in each of 32 cases, at d = 64 to 9,000 and batches of 512 to 65,536 rows, with FP16 and BF16 data, on the Triton and PyTorch backends. Batches above 2^24 rows use FP64 sums in no fixed order. In v0.2.14, the same runs differed every time in 30 of the 32 cases; BF16 at d = 128 and 768 on Triton repeated. With `torch.use_deterministic_algorithms(True)`, FP16 runs on both backends and BF16 runs on the PyTorch one repeated before v0.2.15 too, on easier data at d up to 768.
+- Since v0.2.15, runs repeat bit for bit (centroids, labels, bias and `obj`) in every case tested: one result in 10 runs in each of 32 cases, at d = 64 to 9,000 and batches of 512 to 65,536 rows, with FP16 and BF16 data, on the Triton and PyTorch backends. Batches above 2^24 rows use FP64 sums in no fixed order, so their repeatability is not guaranteed. In v0.2.14, the same runs differed every time in 30 of the 32 cases; BF16 at d = 128 and 768 on Triton repeated. With `torch.use_deterministic_algorithms(True)`, FP16 runs on both backends and BF16 runs on the PyTorch one repeated before v0.2.15 too, on easier data at d up to 768.
 - Graph replay is on by default with the Triton backend on RX 9000 (gfx120x; measured on gfx1200 only): in 12 cases (FP32 converted to BF16 and FP16, 20k to 1M rows, d = 32 to 768, 7 alternating rounds in fresh processes) training took 0.27× to 0.99× of the eager time, with bit-identical results and the same peak memory to within 1 MiB.
-  The PyTorch backend stays eager (0.38× to 0.99× of the time in 3 cases, but a peak 336 MiB higher). Other AMD families stay eager. `cuda_graphs=False` or `EMEANS_ROCM_GRAPH_REPLAY=0` turns replay off; `EMEANS_ROCM_GRAPH_REPLAY=1` turns it on on every AMD GPU and backend, but `memory_estimate` covers replay only with Triton on RX 9000.
+  The PyTorch backend stays eager (0.38× to 0.99× of the time in 3 cases, but a peak 336 MiB higher on Triton 3.8 and 480 MiB on Triton 3.9). Other AMD families stay eager. `cuda_graphs=False` or `EMEANS_ROCM_GRAPH_REPLAY=0` turns replay off; `EMEANS_ROCM_GRAPH_REPLAY=1` turns it on on every AMD GPU and backend, but `memory_estimate` covers replay only with Triton on RX 9000.
 - `memory_estimate` covers it, also with the replay default, not with replay on the PyTorch backend (see above).
-- Other AMD cards and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
+- Other AMD cards, `DistributedEmeansBalanced` and several GPUs are untested. Its kernel settings are upstream's, chosen on an H100, except the tiles and pipeline stages of the capacity cap's search, which on RX 9000 did not fit the shared memory at d = 129 to 256, nor at d = 65 to 128 with up to 128 clusters.
 
 On the CPU, `NumpyEmeansBalanced` needs faiss-cpu 1.16.1 or newer; with an older version it raises an error that says so.
 
@@ -842,7 +842,7 @@ centroids = model.finalize()
 | `donor_rule` | `"proportional"` | Which live cluster a split takes: drawn in proportion to usage, or `"largest"` (the most used clusters first) |
 | `split_eps` | `1e-4` | Size of the split's relative perturbation (faiss's multiplicative split) |
 | `alpha_min_factor` | `0.0` | Floor of the centroid step's cosine schedule, as a fraction of `alpha0`: 0 anneals it to zero (plain e-means stops at 0.1) |
-| `cuda_graphs` | `True` | On a GPU with 16-bit data, replays each kind of step as one CUDA graph (`EmeansBalanced` only; on ROCm by default with the Triton backend on RX 9000, elsewhere with `EMEANS_ROCM_GRAPH_REPLAY=1`) |
+| `cuda_graphs` | `True` | On a GPU with 16-bit operands (FP32 data converted to BF16 included), replays each kind of step as one CUDA graph (`EmeansBalanced` only; on ROCm by default with the Triton backend on RX 9000, elsewhere with `EMEANS_ROCM_GRAPH_REPLAY=1`) |
 
 The other arguments (`d`, `k`, `batch_size`, `alpha0`, `seed`, `verbose`, `max_points_per_centroid`, `assignment_chunk_size`, `centroid_chunk_size`, `assignment_backend`, `capture_assignments`) mean the same as for `Emeans`. `NumpyEmeansBalanced` has no `centroid_chunk_size`, `assignment_backend` or `cuda_graphs`.
 
@@ -858,10 +858,10 @@ By default every cluster aims at exactly the fair share B/k rows per batch. `low
 
 ## Demos and tests
 
+The demos (`demo_e_means.py`, `demo_e_means_distributed.py`, `demo_e_means_sharded.py`) are in upstream
+faiss's `demos/` directory and are not part of this package.
+
 ```bash
-python demos/demo_e_means.py --data-dir /path/to/data     # DEEP1M, one GPU, 3 passes, 10 seeds
-torchrun --standalone --nproc-per-node=2 demos/demo_e_means_distributed.py
-torchrun --standalone --nproc-per-node=2 demos/demo_e_means_sharded.py
 python -m unittest discover -s tests -p 'test_e_means*.py'
 python -m unittest discover -s tests -p 'torch_test_e_means*.py'
 ```

@@ -10,22 +10,22 @@ on an RX 9060 XT, on random FP32 data converted to each format (INT8 and FP8 enc
 
 ## Unreleased
 
-**Summary:** on RX 9000 GPUs, `EmeansBalanced` replays its training steps as CUDA graphs by default with the Triton backend: 0.27× to 0.99× of the eager training time on an RX 9060 XT, with bit-identical results. `memory_estimate` covers it.
+**Summary:** `EmeansBalanced` is no longer experimental on RX 9000 GPUs (tested on an RX 9060 XT); it stays experimental (untested, compile checks only) on the other AMD families. On RX 9000 it replays its training steps as CUDA graphs by default with the Triton backend: 0.27× to 0.99× of the eager training time on an RX 9060 XT, with bit-identical results. `memory_estimate` covers it.
 
 *Changes.* `EmeansBalanced` has its own replay rule, `device_profile.balanced_graph_replay_supported`: on ROCm with `EMEANS_ROCM_GRAPH_REPLAY` unset, replay is on with the Triton backend on RDNA4 (gfx120x) and off otherwise.
-`EMEANS_ROCM_GRAPH_REPLAY=1` still turns it on for every class and backend that supports it (`DistributedEmeansBalanced` refuses `cuda_graphs=True`); any other non-empty value now turns it off for balanced training too, and an empty value counts as unset. The rule is read once per run. The other classes, the PyTorch backend, the other AMD families and NVIDIA are unchanged.
+`EMEANS_ROCM_GRAPH_REPLAY=1` still turns it on for every class and backend that supports it (`DistributedEmeansBalanced` refuses `cuda_graphs=True`); any other non-empty value now turns it off for balanced training too, and an empty value counts as unset. The rule is read once per run. The "experimental" label of `EmeansBalanced` is dropped on RX 9000 in both READMEs and the class docstring. The other classes, the PyTorch backend, the other AMD families and NVIDIA are unchanged.
 `memory_estimate` no longer raises for `EmeansBalanced` with replay and the Triton backend on RX 9000, with an unchanged formula; it still raises with replay on the PyTorch backend, on the other AMD families and on NVIDIA.
 
-*Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8, synthetic data and Cohere embeddings). Time, 7 alternating rounds in fresh processes, default settings (25 passes), third fit of the process: with Triton, 0.27× to 0.99× of the eager time in 12 cases (FP32 converted to BF16 and FP16, 20k to 1M rows, d = 32 to 768, 64 to 4,096 clusters; the gain shrinks as batches grow); the first fit of a process 0.57× to 0.99×.
-Results equal bit for bit in all 15 cases (the 3 PyTorch-backend ones included); peak memory equal to within 1 MiB with Triton, reserved memory 10 to 104 MiB higher.
+*Results* (RX 9060 XT, ROCm 10.1, torch 2.14 with Triton 3.8, synthetic data and Cohere embeddings). Time, 7 alternating rounds in fresh processes, default settings (25 passes), third fit of the process: with Triton, 0.27× to 0.99× of the eager time in 12 cases (FP32 converted to BF16 and FP16, 20k to 1M rows, d = 32 to 768, 64 to 4,096 clusters); the first fit of a process 0.57× to 0.99×.
+Results equal bit for bit in all 15 cases (the 3 PyTorch-backend ones included); peak memory equal to within 1 MiB with Triton, reserved memory 10 to 104 MiB higher; with the PyTorch backend (eager by default) the peak was 336 MiB higher.
 With torch 2.15 and Triton 3.9, the same 15 cases: 0.27× to 0.99× with Triton, results equal bit for bit, peak memory equal with Triton (480 MiB higher with the PyTorch backend).
-Repeatability with the replay default, on both stacks: 10 runs in fresh processes in each of 12 cases (60k × 32, 200k × 128, 100k × 768 and 1M × 64 with 65,536-row batches; FP32, FP16 and BF16) gave one result each, equal to that of 2 eager runs (centroids, labels, bias and `obj`).
-`memory_estimate` with the replay default: never below the measured peak in 256 runs (56 chosen and 200 random settings); the 163 runs that replayed were at 1.01× to 1.97×, and none peaked higher than the same setting measured without replay.
+Repeatability with the replay default, on both stacks, 8 passes: 10 runs in fresh processes in each of 12 cases (60k × 32, 200k × 128, 100k × 768 and 1M × 64 with 65,536-row batches; FP32, FP16 and BF16) gave one result each, equal to that of 2 eager runs (centroids, labels, bias and `obj`).
+`memory_estimate` with the replay default: never below the measured peak in 256 runs (56 chosen and 200 random settings); the 163 runs that replayed were at 1.01× to 1.97×, and none peaked higher than the same setting measured without replay in v0.2.14.
 With the allocator capped at the estimate times 1, 1.11, 1.25, 1.5 and 2, 59, 82, 89, 99 and 100 of 100 random settings trained (81, 94, 100, 100 and 100 without replay in v0.2.14); the only one that needed twice the estimate is 306,653 × 8 with 13,276 clusters (an 89 MiB estimate).
 
-*Hypotheses.* Replay saves the launch overhead of each step, which matters less as batches grow: the gain fell to 0.99× at 900k × 768 with 16,384-row batches. The graph pool holds memory that the eager loop would free and reuse, so reserved memory grows while the allocated peak does not; small estimates suffer most because the pool's segments do not shrink with them.
+*Hypotheses.* Replay saves the launch overhead of each step, which matters less as each step's work grows (batch rows × d): the gain fell to 0.99× at 900k × 768 with 16,384-row batches, although it does not follow batch size alone. The graph pool holds memory that the eager loop would free and reuse, so reserved memory grows while the allocated peak does not; small estimates suffer most because the pool's segments do not shrink with them.
 
-*Known issues and untested paths.* Only gfx1200 was measured; gfx1201 gets the same default untested. `memory_estimate` was measured with Triton 3.8 only. `memory_estimate` bounds allocated memory, not reserved: leave 50% above it with replay (99 of 100 capped settings), more for estimates of about 100 MiB.
+*Known issues and untested paths.* The "experimental" label is dropped for RX 9000 only: the other AMD families have compile checks only, `DistributedEmeansBalanced` is untested on AMD, and batches above 2^24 rows are not guaranteed to repeat. Only gfx1200 was measured; the other RX 9000 chips (gfx1201) are untested, for replay and for everything else. `memory_estimate` was measured with Triton 3.8 only. `memory_estimate` bounds allocated memory, not reserved: leave 50% above it with replay (99 of 100 capped settings), more for estimates of about 100 MiB.
 
 Tests on gfx1200 with faiss-cpu 1.16.1: 304 passed and 32 skipped, 306 and 30 with `EMEANS_ROCM_GRAPH_REPLAY=1`, 304 and 32 on Triton 3.9 with every fast launch checked, 205 and 131 with the GPU hidden; the balanced and `memory_estimate` tests with `EMEANS_ROCM_GRAPH_REPLAY=0`: 41 passed.
 
@@ -45,7 +45,7 @@ The compile tests cover every balanced kernel that AMD GPUs launch, on the four 
 by a factor of 10,000) gave one result each for centroids, labels, bias and `obj`. v0.2.14 gave 10 different results in 30 of them; BF16 at d = 128 and 768 with Triton repeated.
 
 Training time against v0.2.14 (median of 7 alternating rounds): with default batch sizes (4 shapes, d = 32 to 768), Triton FP16 1.04× to 1.06×, Triton BF16 0.98× to 1.07×, PyTorch backend 0.90× to 1.06×;
-with batches of 65,536 rows (1M × 64, 1,024 clusters), 0.67×, 0.59× and 0.88×; at d = 5,000 to 9,000, Triton 0.37× to 0.44× and PyTorch backend 0.45× to 0.52×. The first fit at d = 5,000 and 8,191 compiles for 2 to 3 s longer.
+with batches of 65,536 rows (1M × 64, 1,024 clusters), 0.67×, 0.59× and 0.88×; at d = 5,000 to 9,000, Triton 0.37× to 0.44× and PyTorch backend 0.45× to 0.52×. The first fit at d = 5,000 and 8,191 compiles for 1.7 to 2.7 s longer.
 
 Real text embeddings, `EmeansBalanced` against `NumpyEmeansBalanced` with the same rows, seeds and default settings (bge-small-en-v1.5 embeddings of book passages, 18k × 384 with 180 clusters; Cohere embeddings of Wikipedia, 100k, 300k and 900k × 768 with 1,000, 1,000 and 4,000; 5 seeds each, 3 at 900k):
 the loss on held-out rows is within 0.13% for every seed and 0.05% for the median, with FP32 (converted to BF16), FP16 and the PyTorch backend, and the largest cluster is 1.03 to 1.09 times the average (CPU class: 1.03 to 1.10). Five runs with one seed gave one result in all 12 GPU cases. About a fifth of the book passages overlap another one, so held-out rows there are not independent of the training rows.
@@ -54,7 +54,7 @@ On the same data, plain `Emeans` with 3 passes has a 0.55% to 1.27% lower held-o
 
 Old and new sums on the same data (10 seeds at each of 4 shapes, d = 32 to 768, before the change to the distances): the same labels, and centroids at most 1.2e-7 apart.
 
-`memory_estimate` for `EmeansBalanced` was never below the measured peak in 230 new runs, 100 of them with settings drawn at random: median 1.14×, 1.01× to 1.89×.
+`memory_estimate` for `EmeansBalanced` was never below the measured peak in 232 new runs, 100 of them with settings drawn at random: median 1.14×, 1.01× to 1.89×.
 
 Tests on gfx1200 with faiss-cpu 1.16.1: 299 passed and 32 skipped, 301 and 30 with graph replay, 299 and 32 on Triton 3.9 with every fast launch checked, 202 and 129 with the GPU hidden.
 
