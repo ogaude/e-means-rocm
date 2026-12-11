@@ -1,7 +1,10 @@
 # e-means-rocm
 
-AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md), the mini-batch k-means in
-faiss `contrib/e_means`. The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
+AMD GPU (ROCm) support for [e-means](https://github.com/ogaude/e-means-rocm/blob/main/contrib/e_means/README.md).
+e-means is Meta FAIR's mini-batch k-means
+([paper](https://arxiv.org/abs/2611.09501)), shipped in faiss as `contrib/e_means`.
+
+The goal is that `Emeans(d, k).train(x)` runs on AMD GPUs through the
 fast Triton kernels, as it does on NVIDIA, with NVIDIA results unchanged.
 
 E-means needs only a few passes over the data. On four sets of real text embeddings (18k to 900k rows), `Emeans` with 3 passes had a
@@ -103,7 +106,7 @@ These integrations are built on emeans-core, each in its own repository with its
 | LightRAG | [emeans-lightrag](https://github.com/ogaude/emeans-lightrag) | embedding-based entity deduplication and a diversity reranker |
 | LlamaIndex | [emeans-llamaindex](https://github.com/ogaude/emeans-llamaindex) | near-duplicate removal and diversity reranking |
 
-See all the [emeans repositories](https://github.com/ogaude?tab=repositories&q=emeans). emeans-core itself is alpha, and
+See all the [emeans repositories](https://github.com/ogaude?tab=repositories&q=e-means). emeans-core itself is alpha, and
 [its README](https://github.com/ogaude/emeans-core#install) states the emeans-rocm versions it accepts. Use emeans-rocm
 directly for what emeans-core does not expose, such as tensors already on the GPU or your own training loop.
 
