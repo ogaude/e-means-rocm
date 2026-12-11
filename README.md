@@ -94,9 +94,18 @@ CPU or on a GPU; on AMD GPUs its engine is emeans-rocm. Install a ROCm build of 
 pip install "emeans-core[rocm]"
 ```
 
-**In progress:** the framework integrations are being moved onto emeans-core and tuned, so none is listed here for
-now. emeans-core itself is alpha. It states the emeans-rocm versions it accepts (0.2.3: `>=0.2.12,<0.3`). Use emeans-rocm directly for what
-emeans-core does not expose, such as tensors already on the GPU or your own training loop.
+These integrations are built on emeans-core, each in its own repository with its own status and install steps:
+
+| Framework | Repository | Adds |
+|---|---|---|
+| Dify | [emeans-dify](https://github.com/ogaude/emeans-dify) | deduplication, clustering and diversity reranking, through a sidecar service and two plugins |
+| LangChain | [emeans-langchain](https://github.com/ogaude/emeans-langchain) | clustering filter, diversity reranker and near-duplicate removal at ingestion |
+| LightRAG | [emeans-lightrag](https://github.com/ogaude/emeans-lightrag) | embedding-based entity deduplication and a diversity reranker |
+| LlamaIndex | [emeans-llamaindex](https://github.com/ogaude/emeans-llamaindex) | near-duplicate removal and diversity reranking |
+
+See all the [emeans repositories](https://github.com/ogaude?tab=repositories&q=emeans). emeans-core itself is alpha, and
+[its README](https://github.com/ogaude/emeans-core#install) states the emeans-rocm versions it accepts. Use emeans-rocm
+directly for what emeans-core does not expose, such as tensors already on the GPU or your own training loop.
 
 ## Target GPUs
 
